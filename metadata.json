@@ -1,0 +1,6 @@
+{
+  "name": "PlayMe",
+  "description": "Gesture-driven local video player with variable hold-to-speed scrubbing, live seekbar frame previews, 5-skip thumbnail previews, gallery import, and smart playlists filtered by video name and origin.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
