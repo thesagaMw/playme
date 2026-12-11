@@ -26,6 +26,7 @@ data class PlayerPreferences(
     val skipIntervalSeconds: Int = 10,
     val autoPlayNext: Boolean = true,
     val rememberPosition: Boolean = true,
+    val deleteAfterPlay: Boolean = false,
     val themeMode: AppThemeMode = AppThemeMode.DARK
 )
 
@@ -37,6 +38,7 @@ class PlayerPreferencesRepository(private val context: Context) {
         val SKIP_INTERVAL_SECONDS = intPreferencesKey("skip_interval_seconds")
         val AUTO_PLAY_NEXT = booleanPreferencesKey("auto_play_next")
         val REMEMBER_POSITION = booleanPreferencesKey("remember_position")
+        val DELETE_AFTER_PLAY = booleanPreferencesKey("delete_after_play")
         val CINEMA_DARK_ONLY = booleanPreferencesKey("cinema_dark_only")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
@@ -56,6 +58,7 @@ class PlayerPreferencesRepository(private val context: Context) {
             skipIntervalSeconds = prefs[Keys.SKIP_INTERVAL_SECONDS] ?: 10,
             autoPlayNext = prefs[Keys.AUTO_PLAY_NEXT] ?: true,
             rememberPosition = prefs[Keys.REMEMBER_POSITION] ?: true,
+            deleteAfterPlay = prefs[Keys.DELETE_AFTER_PLAY] ?: false,
             themeMode = resolvedTheme
         )
     }
@@ -78,6 +81,10 @@ class PlayerPreferencesRepository(private val context: Context) {
 
     suspend fun setRememberPosition(enabled: Boolean) {
         context.dataStore.edit { it[Keys.REMEMBER_POSITION] = enabled }
+    }
+
+    suspend fun setDeleteAfterPlay(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.DELETE_AFTER_PLAY] = enabled }
     }
 
     suspend fun setThemeMode(mode: AppThemeMode) {

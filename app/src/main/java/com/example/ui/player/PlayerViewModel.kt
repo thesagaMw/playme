@@ -23,6 +23,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.local.VideoBookmarkEntity
 import com.example.data.local.VideoEntity
+import com.example.data.media.DeviceDeleteOutcome
+import com.example.data.media.PendingDeleteApproval
 import com.example.data.media.ScrubThumbnailExtractor
 import com.example.data.preferences.PlayerPreferences
 import com.example.data.preferences.PlayerPreferencesRepository
@@ -87,6 +89,10 @@ data class PlayerUiState(
     val subtitleTracks: List<TrackOption> = emptyList(),
     val subtitlesDisabled: Boolean = true,
     val currentBookmarks: List<VideoBookmarkEntity> = emptyList(),
+    val deleteAfterPlay: Boolean = false,
+    val pendingDeleteApproval: PendingDeleteApproval? = null,
+    val statusBannerMessage: String? = null,
+    val exitAfterDeleteMessage: String? = null,
     val isMissingFileError: Boolean = false,
     val errorMessage: String? = null
 ) {
@@ -112,6 +118,10 @@ class PlayerViewModel(
     private var originalQueue: List<VideoEntity> = emptyList()
     private var errorRetryCount = 0
     private var fallbackThumbnailBitmap: Bitmap? = null
+    private var sessionDeleteAfterPlayOverride: Boolean? = null
+    private var pendingDeleteTargetVideo: VideoEntity? = null
+    private var pendingDeleteIsEndOfPlayback: Boolean = false
+    private var wasPlayingBeforeDeletePrompt: Boolean = false
     var activeSessionToken: Long = 0L
         private set
     @Volatile
@@ -164,7 +174,23 @@ class PlayerViewModel(
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 errorRetryCount = 0
                 fallbackThumbnailBitmap = null
-                val idx = currentMediaItemIndex
+                val prevState = _uiState.value
+                val finishedVideo = if (
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
+                    prevState.deleteAfterPlay &&
+                    prevState.repeatMode != RepeatModeOption.ONE
+                ) {
+                    prevState.queue.getOrNull(prevState.currentIndex)
+                } else null
+
+                val transitionedId = mediaItem?.mediaId?.toLongOrNull()
+                val idx = if (transitionedId != null) {
+                    prevState.queue.indexOfFirst { it.id == transitionedId }.takeIf { it >= 0 }
+                        ?: currentMediaItemIndex
+                } else {
+                    currentMediaItemIndex
+                }
+
                 _uiState.update { state ->
                     if (idx in state.queue.indices) {
                         val nextVideo = state.queue[idx]
@@ -178,6 +204,23 @@ class PlayerViewModel(
                         )
                     } else state
                 }
+
+                if (finishedVideo != null && transitionedId != finishedVideo.id) {
+                    val removeIdx = (0 until mediaItemCount).firstOrNull { i ->
+                        getMediaItemAt(i).mediaId == finishedVideo.id.toString() && i != currentMediaItemIndex
+                    }
+                    if (removeIdx != null) {
+                        runCatching { removeMediaItem(removeIdx) }
+                    }
+                    removeVideoFromQueues(finishedVideo.id)
+                    if (_uiState.value.sleepAtEndOfVideo) {
+                        pause()
+                        _uiState.update { it.copy(sleepAtEndOfVideo = false) }
+                    }
+                    triggerDeleteAfterPlay(finishedVideo, isEndOfPlayback = false)
+                    return
+                }
+
                 if (_uiState.value.sleepAtEndOfVideo && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                     pause()
                     _uiState.update { it.copy(sleepAtEndOfVideo = false) }
@@ -270,7 +313,8 @@ class PlayerViewModel(
                         baseSpeed = newBase,
                         activeSpeed = if (state.isHoldSpeedActive) state.activeSpeed else newBase,
                         holdStartSpeed = loadedPrefs.holdStartSpeed,
-                        skipIntervalSeconds = loadedPrefs.skipIntervalSeconds
+                        skipIntervalSeconds = loadedPrefs.skipIntervalSeconds,
+                        deleteAfterPlay = sessionDeleteAfterPlayOverride ?: loadedPrefs.deleteAfterPlay
                     )
                 }
                 if (!_uiState.value.isHoldSpeedActive) {
@@ -295,6 +339,10 @@ class PlayerViewModel(
         scrubWorkerJob?.cancel()
         errorRetryCount = 0
         fallbackThumbnailBitmap = null
+        sessionDeleteAfterPlayOverride = null
+        pendingDeleteTargetVideo = null
+        pendingDeleteIsEndOfPlayback = false
+        wasPlayingBeforeDeletePrompt = false
 
         val baseSpeed = prefs.defaultBaseSpeed
         val targetVideo = videos[safeIndex]
@@ -337,6 +385,10 @@ class PlayerViewModel(
                 isHoldSpeedActive = false,
                 holdStartSpeed = prefs.holdStartSpeed,
                 skipIntervalSeconds = prefs.skipIntervalSeconds,
+                deleteAfterPlay = prefs.deleteAfterPlay,
+                pendingDeleteApproval = null,
+                statusBannerMessage = null,
+                exitAfterDeleteMessage = null,
                 isControlsVisible = true,
                 isLocked = false,
                 isShuffled = false,
@@ -451,9 +503,81 @@ class PlayerViewModel(
         resetHoldSpeedIfActive()
         saveCurrentProgress()
         scrubWorkerJob?.cancel()
+        pendingDeleteTargetVideo = null
+        pendingDeleteIsEndOfPlayback = false
+        wasPlayingBeforeDeletePrompt = false
         exoPlayer.pause()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
+    }
+
+    fun toggleDeleteAfterPlay() {
+        val next = !_uiState.value.deleteAfterPlay
+        sessionDeleteAfterPlayOverride = next
+        _uiState.update {
+            it.copy(
+                deleteAfterPlay = next,
+                statusBannerMessage = if (next) "Delete after play: On" else "Delete after play: Off"
+            )
+        }
+    }
+
+    fun clearStatusBannerMessage() {
+        _uiState.update { it.copy(statusBannerMessage = null) }
+    }
+
+    fun consumeExitAfterDeleteMessage() {
+        _uiState.update { it.copy(exitAfterDeleteMessage = null) }
+    }
+
+    fun onSystemDeleteResult(granted: Boolean) {
+        val approval = _uiState.value.pendingDeleteApproval ?: return
+        val targetVideo = pendingDeleteTargetVideo ?: approval.videosToDelete.firstOrNull()
+        val isEndOfPlayback = pendingDeleteIsEndOfPlayback
+        _uiState.update { it.copy(pendingDeleteApproval = null) }
+
+        if (!granted) {
+            pendingDeleteTargetVideo = null
+            val resume = wasPlayingBeforeDeletePrompt
+            wasPlayingBeforeDeletePrompt = false
+            _uiState.update {
+                it.copy(
+                    statusBannerMessage = targetVideo?.let { v -> "Kept \"${v.titleWithoutExt}\"" }
+                        ?: "Deletion cancelled"
+                )
+            }
+            if (resume && !isEndOfPlayback && _uiState.value.queue.isNotEmpty()) {
+                exoPlayer.play()
+            }
+            return
+        }
+
+        val sessionAtStart = activeSessionToken
+        viewModelScope.launch {
+            when (val outcome = repository.completeApprovedDeviceDelete(approval)) {
+                is DeviceDeleteOutcome.Completed -> {
+                    if (sessionAtStart != activeSessionToken) return@launch
+                    pendingDeleteTargetVideo = null
+                    if (targetVideo != null) {
+                        finishAfterPlayDeleteOutcome(
+                            video = targetVideo,
+                            deleted = targetVideo.id in outcome.deletedIds,
+                            blocked = outcome.blockedNames.isNotEmpty(),
+                            isEndOfPlayback = isEndOfPlayback
+                        )
+                    }
+                    if (wasPlayingBeforeDeletePrompt && !isEndOfPlayback && _uiState.value.queue.isNotEmpty()) {
+                        wasPlayingBeforeDeletePrompt = false
+                        exoPlayer.play()
+                    }
+                }
+
+                is DeviceDeleteOutcome.NeedsApproval -> {
+                    if (sessionAtStart != activeSessionToken) return@launch
+                    _uiState.update { it.copy(pendingDeleteApproval = outcome.approval) }
+                }
+            }
+        }
     }
 
     fun togglePlayPause() {
@@ -819,6 +943,15 @@ class PlayerViewModel(
                 repository.savePlaybackProgress(video.id, 0L)
             }
         }
+        if (state.deleteAfterPlay && state.repeatMode != RepeatModeOption.ONE && video != null) {
+            if (state.sleepAtEndOfVideo) {
+                _uiState.update { it.copy(sleepAtEndOfVideo = false) }
+            }
+            exoPlayer.pause()
+            exoPlayer.stop()
+            triggerDeleteAfterPlay(video, isEndOfPlayback = true)
+            return
+        }
         if (state.sleepAtEndOfVideo) {
             exoPlayer.pause()
             _uiState.update { it.copy(sleepAtEndOfVideo = false) }
@@ -826,6 +959,81 @@ class PlayerViewModel(
         }
         if (!prefs.autoPlayNext && state.repeatMode == RepeatModeOption.OFF) {
             exoPlayer.pause()
+        }
+    }
+
+    private fun triggerDeleteAfterPlay(video: VideoEntity, isEndOfPlayback: Boolean) {
+        val sessionAtTrigger = activeSessionToken
+        pendingDeleteTargetVideo = video
+        pendingDeleteIsEndOfPlayback = isEndOfPlayback
+        viewModelScope.launch {
+            when (val outcome = repository.deleteVideosFromDevice(listOf(video))) {
+                is DeviceDeleteOutcome.Completed -> {
+                    if (sessionAtTrigger != activeSessionToken) return@launch
+                    pendingDeleteTargetVideo = null
+                    finishAfterPlayDeleteOutcome(
+                        video = video,
+                        deleted = video.id in outcome.deletedIds,
+                        blocked = outcome.blockedNames.isNotEmpty(),
+                        isEndOfPlayback = isEndOfPlayback
+                    )
+                }
+
+                is DeviceDeleteOutcome.NeedsApproval -> {
+                    if (sessionAtTrigger != activeSessionToken) return@launch
+                    if (!isEndOfPlayback && exoPlayer.isPlaying) {
+                        wasPlayingBeforeDeletePrompt = true
+                        exoPlayer.pause()
+                    } else {
+                        wasPlayingBeforeDeletePrompt = false
+                    }
+                    _uiState.update { it.copy(pendingDeleteApproval = outcome.approval) }
+                }
+            }
+        }
+    }
+
+    private fun finishAfterPlayDeleteOutcome(
+        video: VideoEntity,
+        deleted: Boolean,
+        blocked: Boolean,
+        isEndOfPlayback: Boolean
+    ) {
+        val msg = when {
+            deleted -> "Deleted \"${video.titleWithoutExt}\" from device"
+            blocked -> "Couldn't delete \"${video.titleWithoutExt}\" from external provider"
+            else -> null
+        }
+        if (isEndOfPlayback && deleted) {
+            removeVideoFromQueues(video.id)
+            exoPlayer.clearMediaItems()
+            _uiState.update {
+                it.copy(
+                    exitAfterDeleteMessage = msg ?: "Deleted video from device"
+                )
+            }
+        } else {
+            if (deleted) {
+                removeVideoFromQueues(video.id)
+            }
+            _uiState.update { it.copy(statusBannerMessage = msg) }
+        }
+    }
+
+    private fun removeVideoFromQueues(videoId: Long) {
+        originalQueue = originalQueue.filter { it.id != videoId }
+        _uiState.update { state ->
+            val activeId = state.currentVideo?.id
+            val updatedQueue = state.queue.filter { it.id != videoId }
+            val updatedIdx = if (activeId != null && activeId != videoId) {
+                updatedQueue.indexOfFirst { it.id == activeId }.coerceAtLeast(0)
+            } else {
+                state.currentIndex.coerceIn(0, (updatedQueue.size - 1).coerceAtLeast(0))
+            }
+            state.copy(
+                queue = updatedQueue,
+                currentIndex = updatedIdx
+            )
         }
     }
 

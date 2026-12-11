@@ -8,7 +8,10 @@ import com.example.data.local.PlaylistVideoCrossRef
 import com.example.data.local.VideoBookmarkEntity
 import com.example.data.local.VideoDao
 import com.example.data.local.VideoEntity
+import com.example.data.media.DeviceDeleteOutcome
+import com.example.data.media.DeviceVideoDeleter
 import com.example.data.media.LocalVideoScanner
+import com.example.data.media.PendingDeleteApproval
 import com.example.data.media.VideoMetadataExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -36,7 +39,8 @@ class VideoLibraryRepository(
     private val playlistDao: PlaylistDao,
     private val bookmarkDao: BookmarkDao,
     private val extractor: VideoMetadataExtractor,
-    private val localVideoScanner: LocalVideoScanner
+    private val localVideoScanner: LocalVideoScanner,
+    private val deviceVideoDeleter: DeviceVideoDeleter
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -228,9 +232,40 @@ class VideoLibraryRepository(
         )
     }
 
+    suspend fun requiresInAppDeleteConfirmation(videos: List<VideoEntity>): Boolean =
+        deviceVideoDeleter.requiresInAppConfirmation(videos)
+
+    suspend fun deleteVideosFromDevice(videos: List<VideoEntity>): DeviceDeleteOutcome {
+        if (videos.isEmpty()) return DeviceDeleteOutcome.Completed(emptyList())
+        val outcome = deviceVideoDeleter.deleteVideos(videos)
+        when (outcome) {
+            is DeviceDeleteOutcome.Completed -> deleteVideoIndexRows(outcome.deletedIds)
+            is DeviceDeleteOutcome.NeedsApproval -> deleteVideoIndexRows(outcome.deletedIdsSoFar)
+        }
+        return outcome
+    }
+
+    suspend fun completeApprovedDeviceDelete(approval: PendingDeleteApproval): DeviceDeleteOutcome {
+        val outcome = deviceVideoDeleter.completeApprovedDeletion(approval)
+        when (outcome) {
+            is DeviceDeleteOutcome.Completed -> deleteVideoIndexRows(outcome.deletedIds)
+            is DeviceDeleteOutcome.NeedsApproval -> deleteVideoIndexRows(outcome.deletedIdsSoFar)
+        }
+        return outcome
+    }
+
     suspend fun deleteVideos(videoIds: List<Long>) {
-        if (videoIds.isNotEmpty()) {
-            videoDao.deleteVideosByIds(videoIds)
+        if (videoIds.isEmpty()) return
+        for (id in videoIds) {
+            videoDao.getVideoById(id)?.let { deviceVideoDeleter.deleteCachedThumbnail(it.thumbnailPath) }
+        }
+        deleteVideoIndexRows(videoIds)
+    }
+
+    private suspend fun deleteVideoIndexRows(videoIds: List<Long>) {
+        if (videoIds.isEmpty()) return
+        videoIds.distinct().chunked(500).forEach { chunk ->
+            videoDao.deleteVideosByIds(chunk)
         }
     }
 

@@ -9,6 +9,9 @@ import android.media.AudioManager
 import android.os.Build
 import android.util.Rational
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -40,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.AutoDelete
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Bookmarks
@@ -128,12 +132,39 @@ private fun PlayerVideoSurface(
 @Composable
 fun PlayerScreen(
     viewModel: PlayerViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onPlaybackMessage: (String) -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val activity = context as? Activity
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+
+    val deleteApprovalLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+        onResult = { result ->
+            viewModel.onSystemDeleteResult(result.resultCode == Activity.RESULT_OK)
+        }
+    )
+
+    LaunchedEffect(state.pendingDeleteApproval) {
+        val approval = state.pendingDeleteApproval ?: return@LaunchedEffect
+        deleteApprovalLauncher.launch(IntentSenderRequest.Builder(approval.intentSender).build())
+    }
+
+    LaunchedEffect(state.exitAfterDeleteMessage) {
+        val msg = state.exitAfterDeleteMessage ?: return@LaunchedEffect
+        viewModel.consumeExitAfterDeleteMessage()
+        onPlaybackMessage(msg)
+        onBack()
+    }
+
+    LaunchedEffect(state.statusBannerMessage) {
+        if (state.statusBannerMessage != null) {
+            delay(2200L)
+            viewModel.clearStatusBannerMessage()
+        }
+    }
 
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
@@ -358,6 +389,29 @@ fun PlayerScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // Transient feedback pill for delete-after-play toggles or completed deletions
+        AnimatedVisibility(
+            visible = state.statusBannerMessage != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .padding(top = 64.dp, start = 20.dp, end = 20.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = Color.Black.copy(alpha = 0.82f)
+            ) {
+                Text(
+                    text = state.statusBannerMessage ?: "",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
             }
         }
 
@@ -725,6 +779,25 @@ fun PlayerScreen(
                                     imageVector = Icons.Rounded.BookmarkAdd,
                                     contentDescription = "Pin timestamp bookmark and note",
                                     tint = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+
+                            IconButton(
+                                onClick = viewModel::toggleDeleteAfterPlay,
+                                modifier = Modifier.testTag("player_delete_after_play_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoDelete,
+                                    contentDescription = if (state.deleteAfterPlay) {
+                                        "Delete after play enabled"
+                                    } else {
+                                        "Delete after play disabled"
+                                    },
+                                    tint = if (state.deleteAfterPlay) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        Color.White
+                                    }
                                 )
                             }
                         }

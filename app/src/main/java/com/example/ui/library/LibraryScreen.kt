@@ -1,6 +1,8 @@
 package com.example.ui.library
 
+import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -137,6 +139,18 @@ fun LibraryScreen(
         }
     )
 
+    val deleteApprovalLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult(),
+        onResult = { result ->
+            viewModel.onSystemDeleteResult(result.resultCode == Activity.RESULT_OK)
+        }
+    )
+
+    LaunchedEffect(state.pendingDeleteApproval) {
+        val approval = state.pendingDeleteApproval ?: return@LaunchedEffect
+        deleteApprovalLauncher.launch(IntentSenderRequest.Builder(approval.intentSender).build())
+    }
+
     // Auto-request permission on first launch to automatically scan local videos
     LaunchedEffect(state.hasScanPermission, state.hasRequestedPermissionOnce) {
         if (!state.hasScanPermission && !state.hasRequestedPermissionOnce) {
@@ -219,12 +233,12 @@ fun LibraryScreen(
                             )
                         }
                         IconButton(
-                            onClick = { viewModel.deleteVideos(state.selectedVideoIds.toList()) },
+                            onClick = viewModel::requestDeleteSelectedVideos,
                             modifier = Modifier.testTag("batch_delete_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "Remove selected",
+                                contentDescription = "Delete selected videos from device",
                                 tint = MaterialTheme.colorScheme.error
                             )
                         }
@@ -668,7 +682,7 @@ fun LibraryScreen(
                             onToggleFavorite = { viewModel.toggleFavorite(video) },
                             onAddToPlaylist = { playlistTargetIds = listOf(video.id) },
                             onEditMeta = { editingVideo = video },
-                            onDelete = { viewModel.deleteVideos(listOf(video.id)) }
+                            onDelete = { viewModel.requestDeleteVideos(listOf(video)) }
                         )
                     }
                 }
@@ -761,6 +775,40 @@ fun LibraryScreen(
         )
     }
 
+    state.confirmDeleteVideos?.let { targets ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissInAppDeleteConfirmation,
+            title = {
+                Text(
+                    if (targets.size == 1) "Delete video from device?"
+                    else "Delete ${targets.size} videos from device?"
+                )
+            },
+            text = {
+                Text(
+                    if (targets.size == 1) {
+                        "This permanently deletes \"${targets.first().titleWithoutExt}\" from your device, not just from PlayMe."
+                    } else {
+                        "This permanently deletes these ${targets.size} video files from your device, not just from PlayMe."
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = viewModel::confirmPendingInAppDelete,
+                    modifier = Modifier.testTag("confirm_device_delete_button")
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissInAppDeleteConfirmation) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     MiniReplayOverlayHost(
         previewController = previewController,
         onOpenFullPlayer = { video ->
@@ -771,7 +819,7 @@ fun LibraryScreen(
             onPlayQueue(queue, startIdx, title)
         },
         onRemoveMissingVideo = { video ->
-            viewModel.deleteVideos(listOf(video.id))
+            viewModel.removeMissingVideo(video.id)
         }
     )
 }
@@ -1040,7 +1088,7 @@ private fun VideoListCard(
                         }
                     )
                     DropdownMenuItem(
-                        text = { Text("Remove from Library", color = MaterialTheme.colorScheme.error) },
+                        text = { Text("Delete Video", color = MaterialTheme.colorScheme.error) },
                         leadingIcon = {
                             Icon(
                                 Icons.Rounded.DeleteOutline,

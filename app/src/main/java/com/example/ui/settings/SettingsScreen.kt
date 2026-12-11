@@ -201,6 +201,13 @@ fun SettingsScreen(
                     checked = prefs.rememberPosition,
                     onCheckedChange = { scope.launch { preferencesRepository.setRememberPosition(it) } }
                 )
+                SettingToggleRow(
+                    title = "Delete Video After Play",
+                    subtitle = "Delete the video file from your device after playback finishes",
+                    checked = prefs.deleteAfterPlay,
+                    onCheckedChange = { scope.launch { preferencesRepository.setDeleteAfterPlay(it) } },
+                    switchModifier = Modifier.testTag("setting_delete_after_play")
+                )
             }
         }
 
@@ -213,7 +220,8 @@ private fun SettingToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    switchModifier: Modifier = Modifier
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -228,6 +236,10 @@ private fun SettingToggleRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = switchModifier
+        )
     }
 }

@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.local.VideoEntity
+import com.example.data.media.DeviceDeleteOutcome
+import com.example.data.media.PendingDeleteApproval
 import com.example.data.repository.OriginSummary
 import com.example.data.repository.PlaylistWithVideos
 import com.example.data.repository.VideoLibraryRepository
@@ -42,6 +44,8 @@ data class LibraryUiState(
     val isScanning: Boolean = false,
     val hasScanPermission: Boolean = false,
     val hasRequestedPermissionOnce: Boolean = false,
+    val confirmDeleteVideos: List<VideoEntity>? = null,
+    val pendingDeleteApproval: PendingDeleteApproval? = null,
     val statusMessage: String? = null
 )
 
@@ -56,6 +60,8 @@ private data class FilterParams(
     val isScanning: Boolean,
     val hasScanPermission: Boolean,
     val hasRequestedPermissionOnce: Boolean,
+    val confirmDeleteVideos: List<VideoEntity>?,
+    val pendingDeleteApproval: PendingDeleteApproval?,
     val statusMessage: String?
 )
 
@@ -75,6 +81,8 @@ class LibraryViewModel(
             isScanning = false,
             hasScanPermission = repository.hasVideoPermission(),
             hasRequestedPermissionOnce = false,
+            confirmDeleteVideos = null,
+            pendingDeleteApproval = null,
             statusMessage = null
         )
     )
@@ -129,6 +137,8 @@ class LibraryViewModel(
             isScanning = params.isScanning,
             hasScanPermission = params.hasScanPermission,
             hasRequestedPermissionOnce = params.hasRequestedPermissionOnce,
+            confirmDeleteVideos = params.confirmDeleteVideos,
+            pendingDeleteApproval = params.pendingDeleteApproval,
             statusMessage = params.statusMessage
         )
     }.stateIn(
@@ -256,15 +266,110 @@ class LibraryViewModel(
         }
     }
 
-    fun deleteVideos(videoIds: List<Long>) {
+    fun requestDeleteVideos(videos: List<VideoEntity>) {
+        if (videos.isEmpty()) return
         viewModelScope.launch {
-            repository.deleteVideos(videoIds)
+            if (repository.requiresInAppDeleteConfirmation(videos)) {
+                filterParams.update { it.copy(confirmDeleteVideos = videos) }
+            } else {
+                executeDeviceDelete(videos)
+            }
+        }
+    }
+
+    fun requestDeleteSelectedVideos() {
+        val selectedIds = filterParams.value.selectedVideoIds
+        if (selectedIds.isEmpty()) return
+        val selected = uiState.value.allVideos.filter { it.id in selectedIds }
+        requestDeleteVideos(selected)
+    }
+
+    fun confirmPendingInAppDelete() {
+        val targets = filterParams.value.confirmDeleteVideos ?: return
+        filterParams.update { it.copy(confirmDeleteVideos = null) }
+        viewModelScope.launch {
+            executeDeviceDelete(targets)
+        }
+    }
+
+    fun dismissInAppDeleteConfirmation() {
+        filterParams.update { it.copy(confirmDeleteVideos = null) }
+    }
+
+    fun onSystemDeleteResult(granted: Boolean) {
+        val approval = filterParams.value.pendingDeleteApproval ?: return
+        filterParams.update { it.copy(pendingDeleteApproval = null) }
+        if (!granted) {
+            val msg = if (approval.alreadyDeletedIds.isNotEmpty()) {
+                "Deleted ${approval.alreadyDeletedIds.size} file(s); remaining cancelled"
+            } else {
+                "Deletion cancelled"
+            }
+            filterParams.update { it.copy(statusMessage = msg) }
+            return
+        }
+        viewModelScope.launch {
+            when (val outcome = repository.completeApprovedDeviceDelete(approval)) {
+                is DeviceDeleteOutcome.Completed -> {
+                    filterParams.update {
+                        it.copy(
+                            selectedVideoIds = emptySet(),
+                            statusMessage = buildDeleteStatusMessage(outcome.deletedIds.size, outcome.blockedNames)
+                        )
+                    }
+                }
+
+                is DeviceDeleteOutcome.NeedsApproval -> {
+                    filterParams.update { it.copy(pendingDeleteApproval = outcome.approval) }
+                }
+            }
+        }
+    }
+
+    fun removeMissingVideo(videoId: Long) {
+        viewModelScope.launch {
+            repository.deleteVideos(listOf(videoId))
             filterParams.update {
                 it.copy(
-                    selectedVideoIds = emptySet(),
-                    statusMessage = "Removed ${videoIds.size} video${if (videoIds.size == 1) "" else "s"}"
+                    selectedVideoIds = it.selectedVideoIds - videoId,
+                    statusMessage = "Removed missing video entry"
                 )
             }
+        }
+    }
+
+    private suspend fun executeDeviceDelete(videos: List<VideoEntity>) {
+        when (val outcome = repository.deleteVideosFromDevice(videos)) {
+            is DeviceDeleteOutcome.Completed -> {
+                filterParams.update {
+                    it.copy(
+                        selectedVideoIds = emptySet(),
+                        pendingDeleteApproval = null,
+                        statusMessage = buildDeleteStatusMessage(outcome.deletedIds.size, outcome.blockedNames)
+                    )
+                }
+            }
+
+            is DeviceDeleteOutcome.NeedsApproval -> {
+                filterParams.update {
+                    it.copy(
+                        selectedVideoIds = emptySet(),
+                        pendingDeleteApproval = outcome.approval
+                    )
+                }
+            }
+        }
+    }
+
+    private fun buildDeleteStatusMessage(deletedCount: Int, blockedNames: List<String>): String {
+        return when {
+            deletedCount > 0 && blockedNames.isEmpty() ->
+                "Deleted $deletedCount video file${if (deletedCount == 1) "" else "s"} from device"
+            deletedCount > 0 && blockedNames.isNotEmpty() ->
+                "Deleted $deletedCount file(s); ${blockedNames.size} protected by external provider"
+            blockedNames.isNotEmpty() ->
+                "Storage provider does not allow deleting ${blockedNames.first()}"
+            else -> "No videos deleted"
         }
     }
 

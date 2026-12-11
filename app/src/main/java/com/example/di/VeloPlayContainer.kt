@@ -3,6 +3,7 @@ package com.example.di
 import android.content.Context
 import coil.ImageLoader
 import com.example.data.local.AppDatabase
+import com.example.data.media.DeviceVideoDeleter
 import com.example.data.media.LocalVideoScanner
 import com.example.data.media.ScrubThumbnailExtractor
 import com.example.data.media.VideoMetadataExtractor
@@ -19,6 +20,10 @@ class VeloPlayContainer(context: Context) {
 
     val localVideoScanner: LocalVideoScanner by lazy {
         LocalVideoScanner(appContext)
+    }
+
+    val deviceVideoDeleter: DeviceVideoDeleter by lazy {
+        DeviceVideoDeleter(appContext, localVideoScanner)
     }
 
     val metadataExtractor: VideoMetadataExtractor by lazy {
@@ -44,7 +49,8 @@ class VeloPlayContainer(context: Context) {
             playlistDao = database.playlistDao(),
             bookmarkDao = database.bookmarkDao(),
             extractor = metadataExtractor,
-            localVideoScanner = localVideoScanner
+            localVideoScanner = localVideoScanner,
+            deviceVideoDeleter = deviceVideoDeleter
         )
     }
 
