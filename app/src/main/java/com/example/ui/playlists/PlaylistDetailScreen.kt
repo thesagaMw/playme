@@ -324,7 +324,10 @@ fun PlaylistDetailScreen(
                             .clip(RoundedCornerShape(14.dp))
                             .clickable {
                                 previewController.stop()
-                                onPlayQueue(displayedVideos, index, detail.playlist.name)
+                                val currentList = displayedVideos
+                                val resolvedIdx = currentList.indexOfFirst { it.id == video.id }
+                                val queue = if (resolvedIdx >= 0) currentList else listOf(video)
+                                onPlayQueue(queue, resolvedIdx.coerceAtLeast(0), detail.playlist.name)
                             }
                     ) {
                         Row(
@@ -359,8 +362,7 @@ fun PlaylistDetailScreen(
                                     IconButton(
                                         onClick = {
                                             viewModel.moveVideo(detail.playlist.id, detail.videos, index, index - 1)
-                                        },
-                                        modifier = Modifier.size(34.dp)
+                                        }
                                     ) {
                                         Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move up", modifier = Modifier.size(18.dp))
                                     }
@@ -369,8 +371,7 @@ fun PlaylistDetailScreen(
                                     IconButton(
                                         onClick = {
                                             viewModel.moveVideo(detail.playlist.id, detail.videos, index, index + 1)
-                                        },
-                                        modifier = Modifier.size(34.dp)
+                                        }
                                     ) {
                                         Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move down", modifier = Modifier.size(18.dp))
                                     }
@@ -378,8 +379,7 @@ fun PlaylistDetailScreen(
                                 IconButton(
                                     onClick = {
                                         viewModel.removeVideoFromPlaylist(detail.playlist.id, video.id)
-                                    },
-                                    modifier = Modifier.size(34.dp)
+                                    }
                                 ) {
                                     Icon(
                                         Icons.Rounded.Close,

@@ -43,6 +43,10 @@ class VeloPlayContainer(context: Context) {
             .build()
     }
 
+    val preferencesRepository: PlayerPreferencesRepository by lazy {
+        PlayerPreferencesRepository(appContext)
+    }
+
     val videoLibraryRepository: VideoLibraryRepository by lazy {
         VideoLibraryRepository(
             videoDao = database.videoDao(),
@@ -50,11 +54,8 @@ class VeloPlayContainer(context: Context) {
             bookmarkDao = database.bookmarkDao(),
             extractor = metadataExtractor,
             localVideoScanner = localVideoScanner,
-            deviceVideoDeleter = deviceVideoDeleter
+            deviceVideoDeleter = deviceVideoDeleter,
+            preferencesRepository = preferencesRepository
         )
-    }
-
-    val preferencesRepository: PlayerPreferencesRepository by lazy {
-        PlayerPreferencesRepository(appContext)
     }
 }

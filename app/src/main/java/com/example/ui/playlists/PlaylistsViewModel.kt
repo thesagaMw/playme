@@ -21,6 +21,7 @@ import kotlinx.coroutines.launch
 data class PlaylistsUiState(
     val smartPlaylists: List<PlaylistWithVideos> = emptyList(),
     val manualPlaylists: List<PlaylistWithVideos> = emptyList(),
+    val totalPlaylistCount: Int = 0,
     val allVideos: List<VideoEntity> = emptyList(),
     val originSummaries: List<OriginSummary> = emptyList(),
     val searchQuery: String = ""
@@ -51,6 +52,7 @@ class PlaylistsViewModel(
         PlaylistsUiState(
             smartPlaylists = filteredPlaylists.filter { it.playlist.isSmart },
             manualPlaylists = filteredPlaylists.filter { !it.playlist.isSmart },
+            totalPlaylistCount = playlists.size,
             allVideos = videos,
             originSummaries = origins,
             searchQuery = query

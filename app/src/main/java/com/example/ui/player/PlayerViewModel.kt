@@ -84,6 +84,7 @@ data class PlayerUiState(
     val scrubPositionMs: Long = 0L,
     val scrubThumbnail: Bitmap? = null,
     val sleepTimerRemainingSec: Int? = null,
+    val sleepTimerSelectedMinutes: Int? = null,
     val sleepAtEndOfVideo: Boolean = false,
     val audioTracks: List<TrackOption> = emptyList(),
     val subtitleTracks: List<TrackOption> = emptyList(),
@@ -122,6 +123,8 @@ class PlayerViewModel(
     private var pendingDeleteTargetVideo: VideoEntity? = null
     private var pendingDeleteIsEndOfPlayback: Boolean = false
     private var wasPlayingBeforeDeletePrompt: Boolean = false
+    private val pendingAfterPlayDeletes = ArrayDeque<Pair<VideoEntity, Boolean>>()
+    private var isAfterPlayDeleteInFlight: Boolean = false
     var activeSessionToken: Long = 0L
         private set
     @Volatile
@@ -165,6 +168,30 @@ class PlayerViewModel(
                 }
                 if (playbackState == Player.STATE_READY) {
                     errorRetryCount = 0
+                    val current = _uiState.value.currentVideo
+                    val liveDur = duration.takeIf { it > 0L } ?: 0L
+                    val vWidth = videoSize.width
+                    val vHeight = videoSize.height
+                    if (current != null &&
+                        ((current.durationMs <= 0L && liveDur > 0L) || (current.width <= 0 && vWidth > 0))
+                    ) {
+                        val resolvedDur = if (current.durationMs <= 0L) liveDur else current.durationMs
+                        val resolvedW = if (current.width <= 0) vWidth else current.width
+                        val resolvedH = if (current.height <= 0) vHeight else current.height
+                        _uiState.update { st ->
+                            st.copy(
+                                durationMs = resolvedDur.coerceAtLeast(st.durationMs),
+                                queue = st.queue.map { v ->
+                                    if (v.id == current.id) {
+                                        v.copy(durationMs = resolvedDur, width = resolvedW, height = resolvedH)
+                                    } else v
+                                }
+                            )
+                        }
+                        viewModelScope.launch {
+                            repository.updateDiscoveredMetadata(current.id, resolvedDur, resolvedW, resolvedH)
+                        }
+                    }
                 }
                 if (playbackState == Player.STATE_ENDED) {
                     handlePlaybackEnded()
@@ -205,25 +232,37 @@ class PlayerViewModel(
                     } else state
                 }
 
+                val shouldPauseAutoAdvance =
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
+                        !prefs.autoPlayNext &&
+                        prevState.repeatMode == RepeatModeOption.OFF
+
                 if (finishedVideo != null && transitionedId != finishedVideo.id) {
-                    val removeIdx = (0 until mediaItemCount).firstOrNull { i ->
-                        getMediaItemAt(i).mediaId == finishedVideo.id.toString() && i != currentMediaItemIndex
-                    }
-                    if (removeIdx != null) {
-                        runCatching { removeMediaItem(removeIdx) }
-                    }
-                    removeVideoFromQueues(finishedVideo.id)
-                    if (_uiState.value.sleepAtEndOfVideo) {
+                    if (prevState.sleepAtEndOfVideo) {
                         pause()
-                        _uiState.update { it.copy(sleepAtEndOfVideo = false) }
+                        _uiState.update {
+                            it.copy(
+                                sleepAtEndOfVideo = false,
+                                statusBannerMessage = "Sleep timer ended — playback paused"
+                            )
+                        }
+                    } else if (shouldPauseAutoAdvance) {
+                        pause()
                     }
                     triggerDeleteAfterPlay(finishedVideo, isEndOfPlayback = false)
                     return
                 }
 
-                if (_uiState.value.sleepAtEndOfVideo && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                if (prevState.sleepAtEndOfVideo && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                     pause()
-                    _uiState.update { it.copy(sleepAtEndOfVideo = false) }
+                    _uiState.update {
+                        it.copy(
+                            sleepAtEndOfVideo = false,
+                            statusBannerMessage = "Sleep timer ended — playback paused"
+                        )
+                    }
+                } else if (shouldPauseAutoAdvance) {
+                    pause()
                 }
             }
 
@@ -323,7 +362,6 @@ class PlayerViewModel(
             }
         }
         observeBookmarks()
-        startPositionTicker()
     }
 
     fun startPlayback(
@@ -337,12 +375,16 @@ class PlayerViewModel(
         originalQueue = videos
 
         scrubWorkerJob?.cancel()
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
         errorRetryCount = 0
         fallbackThumbnailBitmap = null
         sessionDeleteAfterPlayOverride = null
         pendingDeleteTargetVideo = null
         pendingDeleteIsEndOfPlayback = false
         wasPlayingBeforeDeletePrompt = false
+        pendingAfterPlayDeletes.clear()
+        isAfterPlayDeleteInFlight = false
 
         val baseSpeed = prefs.defaultBaseSpeed
         val targetVideo = videos[safeIndex]
@@ -364,10 +406,12 @@ class PlayerViewModel(
         }
 
         exoPlayer.stop()
+        exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
         exoPlayer.setMediaItems(mediaItems, safeIndex, startPos)
         exoPlayer.setPlaybackSpeed(baseSpeed)
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
+        startPositionTicker()
 
         wasPlayingBeforeHold = true
 
@@ -392,7 +436,11 @@ class PlayerViewModel(
                 isControlsVisible = true,
                 isLocked = false,
                 isShuffled = false,
+                repeatMode = RepeatModeOption.OFF,
                 scrubThumbnail = null,
+                sleepTimerRemainingSec = null,
+                sleepTimerSelectedMinutes = null,
+                sleepAtEndOfVideo = false,
                 isMissingFileError = false,
                 errorMessage = null
             )
@@ -455,6 +503,7 @@ class PlayerViewModel(
             exoPlayer.setMediaItems(mediaItems, state.currentIndex.coerceIn(0, mediaItems.lastIndex), pos)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
+            startPositionTicker()
         }.onFailure { err ->
             _uiState.update {
                 it.copy(
@@ -502,13 +551,29 @@ class PlayerViewModel(
     fun stopAndClearMedia() {
         resetHoldSpeedIfActive()
         saveCurrentProgress()
+        positionTickerJob?.cancel()
+        positionTickerJob = null
         scrubWorkerJob?.cancel()
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
         pendingDeleteTargetVideo = null
         pendingDeleteIsEndOfPlayback = false
         wasPlayingBeforeDeletePrompt = false
+        pendingAfterPlayDeletes.clear()
+        isAfterPlayDeleteInFlight = false
         exoPlayer.pause()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
+        _uiState.update {
+            it.copy(
+                isPlaying = false,
+                isBuffering = false,
+                pendingDeleteApproval = null,
+                sleepTimerRemainingSec = null,
+                sleepTimerSelectedMinutes = null,
+                sleepAtEndOfVideo = false
+            )
+        }
     }
 
     fun toggleDeleteAfterPlay() {
@@ -538,7 +603,8 @@ class PlayerViewModel(
 
         if (!granted) {
             pendingDeleteTargetVideo = null
-            val resume = wasPlayingBeforeDeletePrompt
+            isAfterPlayDeleteInFlight = false
+            val resume = wasPlayingBeforeDeletePrompt && pendingAfterPlayDeletes.isEmpty()
             wasPlayingBeforeDeletePrompt = false
             _uiState.update {
                 it.copy(
@@ -546,7 +612,10 @@ class PlayerViewModel(
                         ?: "Deletion cancelled"
                 )
             }
-            if (resume && !isEndOfPlayback && _uiState.value.queue.isNotEmpty()) {
+            if (pendingAfterPlayDeletes.isNotEmpty()) {
+                val next = pendingAfterPlayDeletes.removeFirst()
+                triggerDeleteAfterPlay(next.first, next.second)
+            } else if (resume && !isEndOfPlayback && _uiState.value.queue.isNotEmpty()) {
                 exoPlayer.play()
             }
             return
@@ -558,6 +627,7 @@ class PlayerViewModel(
                 is DeviceDeleteOutcome.Completed -> {
                     if (sessionAtStart != activeSessionToken) return@launch
                     pendingDeleteTargetVideo = null
+                    isAfterPlayDeleteInFlight = false
                     if (targetVideo != null) {
                         finishAfterPlayDeleteOutcome(
                             video = targetVideo,
@@ -566,7 +636,10 @@ class PlayerViewModel(
                             isEndOfPlayback = isEndOfPlayback
                         )
                     }
-                    if (wasPlayingBeforeDeletePrompt && !isEndOfPlayback && _uiState.value.queue.isNotEmpty()) {
+                    if (pendingAfterPlayDeletes.isNotEmpty()) {
+                        val next = pendingAfterPlayDeletes.removeFirst()
+                        triggerDeleteAfterPlay(next.first, next.second)
+                    } else if (wasPlayingBeforeDeletePrompt && !isEndOfPlayback && _uiState.value.queue.isNotEmpty()) {
                         wasPlayingBeforeDeletePrompt = false
                         exoPlayer.play()
                     }
@@ -594,8 +667,19 @@ class PlayerViewModel(
         }
     }
 
+    fun play() {
+        if (_uiState.value.isHoldSpeedActive) {
+            onHoldSpeedEnd()
+        }
+        if (exoPlayer.playbackState == Player.STATE_ENDED) {
+            exoPlayer.seekTo(0L)
+        }
+        exoPlayer.play()
+    }
+
     fun pause() {
         resetHoldSpeedIfActive()
+        wasPlayingBeforeDeletePrompt = false
         exoPlayer.pause()
     }
 
@@ -773,16 +857,42 @@ class PlayerViewModel(
             originalQueue
         }
         val newIndex = newQueue.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
-        val pos = exoPlayer.currentPosition
-        val playing = exoPlayer.isPlaying
-        exoPlayer.setMediaItems(
-            newQueue.map {
+        val curExoIdx = exoPlayer.currentMediaItemIndex
+        val currentMatchedInExo = curExoIdx in 0 until exoPlayer.mediaItemCount &&
+            exoPlayer.getMediaItemAt(curExoIdx).mediaId == current.id.toString()
+
+        if (currentMatchedInExo) {
+            if (curExoIdx + 1 < exoPlayer.mediaItemCount) {
+                exoPlayer.removeMediaItems(curExoIdx + 1, exoPlayer.mediaItemCount)
+            }
+            if (curExoIdx > 0) {
+                exoPlayer.removeMediaItems(0, curExoIdx)
+            }
+            val beforeItems = newQueue.subList(0, newIndex).map {
                 MediaItem.Builder().setMediaId(it.id.toString()).setUri(Uri.parse(it.uriString)).build()
-            },
-            newIndex,
-            pos
-        )
-        exoPlayer.playWhenReady = playing
+            }
+            val afterItems = newQueue.subList(newIndex + 1, newQueue.size).map {
+                MediaItem.Builder().setMediaId(it.id.toString()).setUri(Uri.parse(it.uriString)).build()
+            }
+            if (beforeItems.isNotEmpty()) {
+                exoPlayer.addMediaItems(0, beforeItems)
+            }
+            if (afterItems.isNotEmpty()) {
+                exoPlayer.addMediaItems(newIndex + 1, afterItems)
+            }
+        } else {
+            val pos = exoPlayer.currentPosition
+            val playing = exoPlayer.isPlaying
+            exoPlayer.setMediaItems(
+                newQueue.map {
+                    MediaItem.Builder().setMediaId(it.id.toString()).setUri(Uri.parse(it.uriString)).build()
+                },
+                newIndex,
+                pos
+            )
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = playing
+        }
         _uiState.update {
             it.copy(
                 queue = newQueue,
@@ -850,28 +960,61 @@ class PlayerViewModel(
 
     fun setSleepTimerMinutes(minutes: Int?) {
         sleepTimerJob?.cancel()
+        sleepTimerJob = null
         if (minutes == null) {
-            _uiState.update { it.copy(sleepTimerRemainingSec = null, sleepAtEndOfVideo = false) }
+            _uiState.update {
+                it.copy(
+                    sleepTimerRemainingSec = null,
+                    sleepTimerSelectedMinutes = null,
+                    sleepAtEndOfVideo = false,
+                    statusBannerMessage = "Sleep timer: Off"
+                )
+            }
             return
         }
-        _uiState.update { it.copy(sleepTimerRemainingSec = minutes * 60, sleepAtEndOfVideo = false) }
+        val totalSeconds = minutes * 60
+        _uiState.update {
+            it.copy(
+                sleepTimerRemainingSec = totalSeconds,
+                sleepTimerSelectedMinutes = minutes,
+                sleepAtEndOfVideo = false,
+                statusBannerMessage = "Sleep timer: ${minutes}m"
+            )
+        }
         sleepTimerJob = viewModelScope.launch {
-            var remaining = minutes * 60
+            var remaining = totalSeconds
             while (remaining > 0 && isActive) {
                 delay(1000L)
                 remaining--
                 _uiState.update { it.copy(sleepTimerRemainingSec = remaining) }
             }
             if (isActive && remaining == 0) {
+                resetHoldSpeedIfActive()
+                wasPlayingBeforeDeletePrompt = false
                 exoPlayer.pause()
-                _uiState.update { it.copy(sleepTimerRemainingSec = null) }
+                _uiState.update {
+                    it.copy(
+                        sleepTimerRemainingSec = null,
+                        sleepTimerSelectedMinutes = null,
+                        isPlaying = false,
+                        statusBannerMessage = "Sleep timer ended — playback paused"
+                    )
+                }
             }
         }
     }
 
     fun setSleepAtEndOfVideo() {
         sleepTimerJob?.cancel()
-        _uiState.update { it.copy(sleepTimerRemainingSec = null, sleepAtEndOfVideo = true) }
+        sleepTimerJob = null
+        _uiState.update {
+            it.copy(
+                sleepTimerRemainingSec = null,
+                sleepTimerSelectedMinutes = null,
+                sleepAtEndOfVideo = true,
+                statusBannerMessage = "Will stop after current video"
+            )
+        }
     }
 
     fun selectTrack(option: TrackOption) {
@@ -949,12 +1092,19 @@ class PlayerViewModel(
             }
             exoPlayer.pause()
             exoPlayer.stop()
+            exoPlayer.clearMediaItems()
             triggerDeleteAfterPlay(video, isEndOfPlayback = true)
             return
         }
         if (state.sleepAtEndOfVideo) {
             exoPlayer.pause()
-            _uiState.update { it.copy(sleepAtEndOfVideo = false) }
+            _uiState.update {
+                it.copy(
+                    sleepAtEndOfVideo = false,
+                    isPlaying = false,
+                    statusBannerMessage = "Sleep timer ended — playback paused"
+                )
+            }
             return
         }
         if (!prefs.autoPlayNext && state.repeatMode == RepeatModeOption.OFF) {
@@ -963,25 +1113,42 @@ class PlayerViewModel(
     }
 
     private fun triggerDeleteAfterPlay(video: VideoEntity, isEndOfPlayback: Boolean) {
+        if (isAfterPlayDeleteInFlight || _uiState.value.pendingDeleteApproval != null) {
+            if (pendingDeleteTargetVideo?.id != video.id &&
+                pendingAfterPlayDeletes.none { it.first.id == video.id }
+            ) {
+                pendingAfterPlayDeletes.addLast(video to isEndOfPlayback)
+            }
+            return
+        }
         val sessionAtTrigger = activeSessionToken
+        isAfterPlayDeleteInFlight = true
         pendingDeleteTargetVideo = video
         pendingDeleteIsEndOfPlayback = isEndOfPlayback
+        val wasActiveBeforeTrigger = !isEndOfPlayback &&
+            (prefs.autoPlayNext || _uiState.value.repeatMode != RepeatModeOption.OFF) &&
+            (exoPlayer.playWhenReady || exoPlayer.isPlaying)
         viewModelScope.launch {
             when (val outcome = repository.deleteVideosFromDevice(listOf(video))) {
                 is DeviceDeleteOutcome.Completed -> {
                     if (sessionAtTrigger != activeSessionToken) return@launch
                     pendingDeleteTargetVideo = null
+                    isAfterPlayDeleteInFlight = false
                     finishAfterPlayDeleteOutcome(
                         video = video,
                         deleted = video.id in outcome.deletedIds,
                         blocked = outcome.blockedNames.isNotEmpty(),
                         isEndOfPlayback = isEndOfPlayback
                     )
+                    if (pendingAfterPlayDeletes.isNotEmpty()) {
+                        val next = pendingAfterPlayDeletes.removeFirst()
+                        triggerDeleteAfterPlay(next.first, next.second)
+                    }
                 }
 
                 is DeviceDeleteOutcome.NeedsApproval -> {
                     if (sessionAtTrigger != activeSessionToken) return@launch
-                    if (!isEndOfPlayback && exoPlayer.isPlaying) {
+                    if (!isEndOfPlayback && (wasActiveBeforeTrigger || exoPlayer.playWhenReady || exoPlayer.isPlaying)) {
                         wasPlayingBeforeDeletePrompt = true
                         exoPlayer.pause()
                     } else {
@@ -1004,18 +1171,30 @@ class PlayerViewModel(
             blocked -> "Couldn't delete \"${video.titleWithoutExt}\" from external provider"
             else -> null
         }
-        if (isEndOfPlayback && deleted) {
+        if (deleted) {
+            if (!isEndOfPlayback) {
+                val removeIdx = (0 until exoPlayer.mediaItemCount).firstOrNull { i ->
+                    exoPlayer.getMediaItemAt(i).mediaId == video.id.toString() && i != exoPlayer.currentMediaItemIndex
+                }
+                if (removeIdx != null) {
+                    runCatching { exoPlayer.removeMediaItem(removeIdx) }
+                }
+            }
             removeVideoFromQueues(video.id)
+        }
+        val queueNowEmpty = _uiState.value.queue.isEmpty()
+        if ((isEndOfPlayback && deleted) || (deleted && queueNowEmpty)) {
             exoPlayer.clearMediaItems()
-            _uiState.update {
-                it.copy(
-                    exitAfterDeleteMessage = msg ?: "Deleted video from device"
-                )
+            if (pendingAfterPlayDeletes.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        exitAfterDeleteMessage = msg ?: "Deleted video from device"
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(statusBannerMessage = msg) }
             }
         } else {
-            if (deleted) {
-                removeVideoFromQueues(video.id)
-            }
             _uiState.update { it.copy(statusBannerMessage = msg) }
         }
     }
@@ -1042,11 +1221,13 @@ class PlayerViewModel(
         positionTickerJob = viewModelScope.launch {
             var saveTick = 0
             while (isActive) {
-                if (!_uiState.value.isScrubbing) {
+                if (!_uiState.value.isScrubbing && exoPlayer.mediaItemCount > 0) {
                     val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
                     val dur = exoPlayer.duration.takeIf { it > 0L }
                         ?: _uiState.value.currentVideo?.durationMs ?: 0L
-                    _uiState.update { it.copy(currentPositionMs = pos, durationMs = dur) }
+                    if (_uiState.value.currentPositionMs != pos || _uiState.value.durationMs != dur) {
+                        _uiState.update { it.copy(currentPositionMs = pos, durationMs = dur) }
+                    }
                     if (exoPlayer.isPlaying && ++saveTick >= 20) {
                         saveTick = 0
                         saveCurrentProgress()

@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -51,4 +52,11 @@ interface PlaylistDao {
 
     @Query("UPDATE playlist_videos SET sortOrder = :sortOrder WHERE playlistId = :playlistId AND videoId = :videoId")
     suspend fun updateSortOrder(playlistId: Long, videoId: Long, sortOrder: Int)
+
+    @Transaction
+    suspend fun reorderPlaylistVideos(playlistId: Long, orderedVideoIds: List<Long>) {
+        orderedVideoIds.forEachIndexed { idx, videoId ->
+            updateSortOrder(playlistId, videoId, idx)
+        }
+    }
 }

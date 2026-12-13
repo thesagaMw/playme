@@ -166,8 +166,12 @@ private fun PlayMeApp(
     }
 
     val launchPlayer: (List<VideoEntity>, Int, String) -> Unit = { videos, startIndex, title ->
-        playerViewModel.startPlayback(videos, startIndex, title)
-        navController.navigate(PlayerRoute)
+        if (videos.isNotEmpty() && currentDestination?.hasRoute<PlayerRoute>() != true) {
+            playerViewModel.startPlayback(videos, startIndex, title)
+            navController.navigate(PlayerRoute) {
+                launchSingleTop = true
+            }
+        }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {

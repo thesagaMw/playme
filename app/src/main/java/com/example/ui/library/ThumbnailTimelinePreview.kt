@@ -56,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -367,7 +368,7 @@ fun MiniReplayOverlayHost(
 
         val startIdx = activeStepIndex.coerceIn(0, percentages.lastIndex)
         for (idx in startIdx until positions.size) {
-            if (!isActive || isReleased || errorMessage != null || isAutoTourPaused) break
+            if (!isActive || isReleased || errorMessage != null || isAutoTourPaused || tourCompleted) break
             activeStepIndex = idx
             val targetMs = positions[idx]
             val currentPos = runCatching { exoPlayer.currentPosition }.getOrDefault(0L)
@@ -381,12 +382,13 @@ fun MiniReplayOverlayHost(
 
             // Wait briefly if buffering after seek, then let the segment play naturally
             var bufWaits = 0
-            while (isActive && !isReleased && errorMessage == null && bufWaits < 15) {
+            while (isActive && !isReleased && errorMessage == null && !tourCompleted && bufWaits < 15) {
                 val buffering = runCatching { exoPlayer.playbackState == Player.STATE_BUFFERING }.getOrDefault(false)
                 if (!buffering) break
                 delay(80L)
                 bufWaits++
             }
+            if (tourCompleted) break
             delay(segmentWindowMs)
         }
 
@@ -400,6 +402,14 @@ fun MiniReplayOverlayHost(
         onDismissRequest = { previewController.stop() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        val dialogView = LocalView.current
+        val keepOverlayAwake = isPlaying && !isAutoTourPaused && !tourCompleted && errorMessage == null
+        DisposableEffect(dialogView, keepOverlayAwake) {
+            dialogView.keepScreenOn = keepOverlayAwake
+            onDispose {
+                dialogView.keepScreenOn = false
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()

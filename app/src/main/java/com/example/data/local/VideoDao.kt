@@ -18,11 +18,31 @@ interface VideoDao {
     @Query("SELECT * FROM videos")
     suspend fun getAllVideosOnce(): List<VideoEntity>
 
+    @Query("SELECT COUNT(*) FROM videos")
+    suspend fun getVideoCount(): Int
+
+    @Query("SELECT COUNT(*) FROM videos WHERE durationMs <= 0 AND uriString LIKE 'content://media/%'")
+    suspend fun getZeroDurationMediaStoreVideoCount(): Int
+
     @Query("SELECT * FROM videos WHERE id = :id")
     suspend fun getVideoById(id: Long): VideoEntity?
 
     @Query("SELECT * FROM videos WHERE uriString = :uriString LIMIT 1")
     suspend fun getVideoByUri(uriString: String): VideoEntity?
+
+    @Query(
+        "UPDATE videos SET " +
+            "durationMs = CASE WHEN durationMs <= 0 THEN :durationMs ELSE durationMs END, " +
+            "width = CASE WHEN width <= 0 THEN :width ELSE width END, " +
+            "height = CASE WHEN height <= 0 THEN :height ELSE height END " +
+            "WHERE id = :videoId"
+    )
+    suspend fun updateDiscoveredMetadata(
+        videoId: Long,
+        durationMs: Long,
+        width: Int,
+        height: Int
+    )
 
     @Query(
         "UPDATE videos SET uriString = :uriString, sourcePath = :sourcePath, " +
@@ -35,6 +55,23 @@ interface VideoDao {
     suspend fun updateResolvedSource(
         videoId: Long,
         uriString: String,
+        sourcePath: String,
+        durationMs: Long,
+        width: Int,
+        height: Int,
+        sizeBytes: Long
+    )
+
+    @Query(
+        "UPDATE videos SET sourcePath = :sourcePath, " +
+            "durationMs = CASE WHEN :durationMs > 0 THEN :durationMs ELSE durationMs END, " +
+            "width = CASE WHEN :width > 0 THEN :width ELSE width END, " +
+            "height = CASE WHEN :height > 0 THEN :height ELSE height END, " +
+            "sizeBytes = CASE WHEN :sizeBytes > 0 THEN :sizeBytes ELSE sizeBytes END " +
+            "WHERE id = :videoId"
+    )
+    suspend fun updateMediaStoreFields(
+        videoId: Long,
         sourcePath: String,
         durationMs: Long,
         width: Int,

@@ -13,10 +13,13 @@ import com.example.data.media.DeviceVideoDeleter
 import com.example.data.media.LocalVideoScanner
 import com.example.data.media.PendingDeleteApproval
 import com.example.data.media.VideoMetadataExtractor
+import com.example.data.preferences.PlayerPreferencesRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -40,9 +43,11 @@ class VideoLibraryRepository(
     private val bookmarkDao: BookmarkDao,
     private val extractor: VideoMetadataExtractor,
     private val localVideoScanner: LocalVideoScanner,
-    private val deviceVideoDeleter: DeviceVideoDeleter
+    private val deviceVideoDeleter: DeviceVideoDeleter,
+    private val preferencesRepository: PlayerPreferencesRepository? = null
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val scanMutex = Mutex()
 
     val allVideos: Flow<List<VideoEntity>> = videoDao.observeAllVideos()
 
@@ -99,71 +104,111 @@ class VideoLibraryRepository(
         localVideoScanner.isUriReadable(uri)
     }
 
-    suspend fun scanAndSyncDeviceVideos(): Int {
-        val hasPerm = localVideoScanner.hasVideoReadPermission()
-        val scanned = if (hasPerm) localVideoScanner.scanDeviceVideos() else emptyList()
+    suspend fun scanAndSyncDeviceVideos(force: Boolean = true): Int = withContext(Dispatchers.IO) {
+        scanMutex.withLock {
+            val hasPerm = localVideoScanner.hasVideoReadPermission()
+            val currentVersion = if (hasPerm) localVideoScanner.getCurrentMediaVersion() else null
 
-        val existingVideos = videoDao.getAllVideosOnce()
-        val existingByUri = existingVideos.associateBy { it.uriString }.toMutableMap()
-
-        for (existing in existingVideos) {
-            val uri = runCatching { Uri.parse(existing.uriString) }.getOrNull()
-            val isPicker = existing.uriString.contains("/picker")
-            val isReadable = uri != null && !isPicker && localVideoScanner.isUriReadable(uri)
-
-            if (!isReadable) {
-                val match = scanned.firstOrNull { candidate ->
-                    candidate.displayName.equals(existing.displayName, ignoreCase = true) &&
-                        ((existing.sizeBytes > 0L && candidate.sizeBytes == existing.sizeBytes) ||
-                            (existing.durationMs > 0L && candidate.durationMs == existing.durationMs) ||
-                            (existing.sizeBytes <= 0L && existing.durationMs <= 0L))
-                }
-                if (match != null) {
-                    val owner = existingByUri[match.uriString]
-                    if (owner == null || owner.id == existing.id) {
-                        videoDao.updateResolvedSource(
-                            videoId = existing.id,
-                            uriString = match.uriString,
-                            sourcePath = match.sourcePath,
-                            durationMs = match.durationMs,
-                            width = match.width,
-                            height = match.height,
-                            sizeBytes = match.sizeBytes
-                        )
-                        existingByUri.remove(existing.uriString)
-                        existingByUri[match.uriString] = existing.copy(uriString = match.uriString)
-                    } else if (uri == null || !localVideoScanner.isUriReadable(uri)) {
-                        videoDao.deleteVideoById(existing.id)
-                    }
-                } else {
-                    val isDeletedMedia = hasPerm && existing.uriString.startsWith("content://media/")
-                    val isDeletedLocalFile = existing.uriString.startsWith("file://")
-                    val isExpiredPicker = isPicker && (uri == null || !localVideoScanner.isUriReadable(uri))
-                    if (isDeletedMedia || isDeletedLocalFile || isExpiredPicker) {
-                        videoDao.deleteVideoById(existing.id)
-                    }
-                }
-            } else if (existing.durationMs <= 0L || existing.width <= 0) {
-                val match = scanned.firstOrNull { it.uriString == existing.uriString }
-                if (match != null && (match.durationMs > 0L || match.width > 0)) {
-                    videoDao.updateResolvedSource(
-                        videoId = existing.id,
-                        uriString = existing.uriString,
-                        sourcePath = existing.sourcePath,
-                        durationMs = match.durationMs,
-                        width = match.width,
-                        height = match.height,
-                        sizeBytes = match.sizeBytes
-                    )
+            if (!force && hasPerm && currentVersion != null && preferencesRepository != null) {
+                val lastVersion = preferencesRepository.getLastSyncedMediaVersion()
+                val existingCount = videoDao.getVideoCount()
+                val zeroDurationMediaCount = videoDao.getZeroDurationMediaStoreVideoCount()
+                if (lastVersion == currentVersion && existingCount > 0 && zeroDurationMediaCount == 0) {
+                    return@withLock 0
                 }
             }
-        }
 
-        if (scanned.isEmpty()) return 0
-        val toInsert = scanned.filter { it.uriString !in existingByUri }
-        if (toInsert.isEmpty()) return 0
-        val rowIds = videoDao.insertVideos(toInsert)
-        return rowIds.count { it > 0L }
+            val scanned = if (hasPerm) localVideoScanner.scanDeviceVideos() else emptyList()
+            val scannedByUri = scanned.associateBy { it.uriString }
+
+            val existingVideos = videoDao.getAllVideosOnce()
+            val existingByUri = existingVideos.associateBy { it.uriString }.toMutableMap()
+            val idsToDelete = mutableListOf<Long>()
+
+            for (existing in existingVideos) {
+                val matchedScanned = scannedByUri[existing.uriString]
+                if (matchedScanned != null) {
+                    // Already indexed & confirmed present in MediaStore (zero file-open IPC)
+                    val needsMetadataRefresh = (existing.durationMs <= 0L && matchedScanned.durationMs > 0L) ||
+                        (existing.width <= 0 && matchedScanned.width > 0) ||
+                        (matchedScanned.sizeBytes > 0L && existing.sizeBytes != matchedScanned.sizeBytes) ||
+                        (matchedScanned.sourcePath.isNotBlank() && existing.sourcePath != matchedScanned.sourcePath)
+                    if (needsMetadataRefresh) {
+                        videoDao.updateMediaStoreFields(
+                            videoId = existing.id,
+                            sourcePath = matchedScanned.sourcePath.ifBlank { existing.sourcePath },
+                            durationMs = matchedScanned.durationMs,
+                            width = matchedScanned.width,
+                            height = matchedScanned.height,
+                            sizeBytes = matchedScanned.sizeBytes
+                        )
+                    }
+                    continue
+                }
+
+                val uri = runCatching { Uri.parse(existing.uriString) }.getOrNull()
+                val isPicker = existing.uriString.contains("/picker")
+                val isMediaStoreRow = hasPerm && existing.uriString.startsWith("content://media/")
+                val isBrokenMediaStub = isMediaStoreRow && existing.durationMs <= 0L
+                val isReadable = !isBrokenMediaStub && uri != null && !isPicker && localVideoScanner.isUriReadable(uri)
+
+                if (!isReadable) {
+                    val match = if (!isBrokenMediaStub) {
+                        scanned.firstOrNull { candidate ->
+                            candidate.displayName.equals(existing.displayName, ignoreCase = true) &&
+                                ((existing.sizeBytes > 0L && candidate.sizeBytes == existing.sizeBytes) ||
+                                    (existing.durationMs > 0L && candidate.durationMs == existing.durationMs))
+                        }
+                    } else null
+                    if (match != null) {
+                        val owner = existingByUri[match.uriString]
+                        if (owner == null || owner.id == existing.id) {
+                            videoDao.updateResolvedSource(
+                                videoId = existing.id,
+                                uriString = match.uriString,
+                                sourcePath = match.sourcePath,
+                                durationMs = match.durationMs,
+                                width = match.width,
+                                height = match.height,
+                                sizeBytes = match.sizeBytes
+                            )
+                            existingByUri.remove(existing.uriString)
+                            existingByUri[match.uriString] = existing.copy(uriString = match.uriString)
+                        } else {
+                            deviceVideoDeleter.deleteCachedThumbnail(existing.thumbnailPath)
+                            idsToDelete.add(existing.id)
+                        }
+                    } else {
+                        val isDeletedMedia = isMediaStoreRow
+                        val isDeletedLocalFile = existing.uriString.startsWith("file://")
+                        val isExpiredPicker = isPicker && (uri == null || !localVideoScanner.isUriReadable(uri))
+                        if (isDeletedMedia || isDeletedLocalFile || isExpiredPicker) {
+                            deviceVideoDeleter.deleteCachedThumbnail(existing.thumbnailPath)
+                            idsToDelete.add(existing.id)
+                        }
+                    }
+                }
+            }
+
+            if (idsToDelete.isNotEmpty()) {
+                deleteVideoIndexRows(idsToDelete)
+            }
+
+            var addedCount = 0
+            if (scanned.isNotEmpty()) {
+                val toInsert = scanned.filter { it.uriString !in existingByUri }
+                if (toInsert.isNotEmpty()) {
+                    val rowIds = videoDao.insertVideos(toInsert)
+                    addedCount = rowIds.count { it > 0L }
+                }
+            }
+
+            if (hasPerm && currentVersion != null) {
+                preferencesRepository?.setLastSyncedMediaVersion(currentVersion)
+            }
+
+            addedCount
+        }
     }
 
     suspend fun importVideos(uris: List<Uri>): List<VideoEntity> {
@@ -177,13 +222,20 @@ class VideoLibraryRepository(
             val entity = extractor.extract(uri)
             val alreadyByResolved = videoDao.getVideoByUri(entity.uriString)
             if (alreadyByResolved != null) {
+                if (entity.thumbnailPath != null && entity.thumbnailPath != alreadyByResolved.thumbnailPath) {
+                    deviceVideoDeleter.deleteCachedThumbnail(entity.thumbnailPath)
+                }
                 if (existing != null && existing.id != alreadyByResolved.id) {
+                    deviceVideoDeleter.deleteCachedThumbnail(existing.thumbnailPath)
                     videoDao.deleteVideoById(existing.id)
                 }
                 imported.add(alreadyByResolved)
                 continue
             }
             if (existing != null) {
+                if (entity.thumbnailPath != null && entity.thumbnailPath != existing.thumbnailPath) {
+                    deviceVideoDeleter.deleteCachedThumbnail(entity.thumbnailPath)
+                }
                 videoDao.updateResolvedSource(
                     videoId = existing.id,
                     uriString = entity.uriString,
@@ -199,6 +251,7 @@ class VideoLibraryRepository(
                 if (insertedId > 0L) {
                     imported.add(entity.copy(id = insertedId))
                 } else {
+                    deviceVideoDeleter.deleteCachedThumbnail(entity.thumbnailPath)
                     videoDao.getVideoByUri(entity.uriString)?.let { imported.add(it) }
                 }
             }
@@ -213,6 +266,21 @@ class VideoLibraryRepository(
             videoId = videoId,
             positionMs = positionMs.coerceAtLeast(0L),
             playedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    suspend fun updateDiscoveredMetadata(
+        videoId: Long,
+        durationMs: Long,
+        width: Int,
+        height: Int
+    ) {
+        if (durationMs <= 0L && width <= 0 && height <= 0) return
+        videoDao.updateDiscoveredMetadata(
+            videoId = videoId,
+            durationMs = durationMs.coerceAtLeast(0L),
+            width = width.coerceAtLeast(0),
+            height = height.coerceAtLeast(0)
         )
     }
 
@@ -239,8 +307,18 @@ class VideoLibraryRepository(
         if (videos.isEmpty()) return DeviceDeleteOutcome.Completed(emptyList())
         val outcome = deviceVideoDeleter.deleteVideos(videos)
         when (outcome) {
-            is DeviceDeleteOutcome.Completed -> deleteVideoIndexRows(outcome.deletedIds)
-            is DeviceDeleteOutcome.NeedsApproval -> deleteVideoIndexRows(outcome.deletedIdsSoFar)
+            is DeviceDeleteOutcome.Completed -> {
+                deleteVideoIndexRows(outcome.deletedIds)
+                if (outcome.deletedIds.isNotEmpty()) {
+                    preferencesRepository?.setLastSyncedMediaVersion(null)
+                }
+            }
+            is DeviceDeleteOutcome.NeedsApproval -> {
+                deleteVideoIndexRows(outcome.deletedIdsSoFar)
+                if (outcome.deletedIdsSoFar.isNotEmpty()) {
+                    preferencesRepository?.setLastSyncedMediaVersion(null)
+                }
+            }
         }
         return outcome
     }
@@ -248,8 +326,18 @@ class VideoLibraryRepository(
     suspend fun completeApprovedDeviceDelete(approval: PendingDeleteApproval): DeviceDeleteOutcome {
         val outcome = deviceVideoDeleter.completeApprovedDeletion(approval)
         when (outcome) {
-            is DeviceDeleteOutcome.Completed -> deleteVideoIndexRows(outcome.deletedIds)
-            is DeviceDeleteOutcome.NeedsApproval -> deleteVideoIndexRows(outcome.deletedIdsSoFar)
+            is DeviceDeleteOutcome.Completed -> {
+                deleteVideoIndexRows(outcome.deletedIds)
+                if (outcome.deletedIds.isNotEmpty()) {
+                    preferencesRepository?.setLastSyncedMediaVersion(null)
+                }
+            }
+            is DeviceDeleteOutcome.NeedsApproval -> {
+                deleteVideoIndexRows(outcome.deletedIdsSoFar)
+                if (outcome.deletedIdsSoFar.isNotEmpty()) {
+                    preferencesRepository?.setLastSyncedMediaVersion(null)
+                }
+            }
         }
         return outcome
     }
@@ -380,9 +468,7 @@ class VideoLibraryRepository(
         val mutable = currentList.toMutableList()
         val moved = mutable.removeAt(fromIndex)
         mutable.add(toIndex, moved)
-        mutable.forEachIndexed { idx, video ->
-            playlistDao.updateSortOrder(playlistId, video.id, idx)
-        }
+        playlistDao.reorderPlaylistVideos(playlistId, mutable.map { it.id })
     }
 
     fun decodeOrigins(originsJson: String): List<String> {

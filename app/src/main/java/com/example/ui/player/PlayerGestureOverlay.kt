@@ -97,6 +97,7 @@ fun PlayerGestureOverlay(
     onHoldSpeedEnd: () -> Unit,
     onBrightnessChange: (Float) -> Unit,
     onVolumeChange: (Float) -> Unit,
+    onReadLiveVolumeRatio: () -> Float = { currentVolumeRatio },
     modifier: Modifier = Modifier
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -121,6 +122,7 @@ fun PlayerGestureOverlay(
     val currentVolumeState by rememberUpdatedState(currentVolumeRatio)
     val currentOnBrightness by rememberUpdatedState(onBrightnessChange)
     val currentOnVolume by rememberUpdatedState(onVolumeChange)
+    val currentReadLiveVolume by rememberUpdatedState(onReadLiveVolumeRatio)
 
     var skipPulseSide by remember { mutableStateOf<TapSide?>(null) }
     var accumulatedSkipSec by remember { mutableIntStateOf(0) }
@@ -284,7 +286,7 @@ fun PlayerGestureOverlay(
                                                 mode = GestureMode.VERTICAL_ADJUST
                                                 verticalSide = if (downPos.x < width * 0.5f) TapSide.LEFT else TapSide.RIGHT
                                                 startBrightness = currentBrightnessState
-                                                startVolume = currentVolumeState
+                                                startVolume = currentReadLiveVolume()
                                                 change.consume()
                                             } else {
                                                 // Held < 300ms (any move before 500ms speed trigger) -> Horizontal Seek with preview

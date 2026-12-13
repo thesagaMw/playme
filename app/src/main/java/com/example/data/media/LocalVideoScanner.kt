@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -27,6 +28,14 @@ class LocalVideoScanner(private val context: Context) {
             context,
             requiredVideoPermission()
         ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun getCurrentMediaVersion(): String? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { MediaStore.getVersion(context, MediaStore.VOLUME_EXTERNAL) }.getOrNull()
+        } else {
+            null
+        }
     }
 
     fun isUriReadable(uri: Uri): Boolean {
@@ -57,11 +66,15 @@ class LocalVideoScanner(private val context: Context) {
                     add(MediaStore.Video.Media.RELATIVE_PATH)
                 }
             }.toTypedArray()
-            val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                "${MediaStore.Video.Media.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.IS_PENDING} = 0"
-            } else {
-                "${MediaStore.Video.Media.DISPLAY_NAME} = ?"
-            }
+            val selection = buildList {
+                add("${MediaStore.Video.Media.DISPLAY_NAME} = ?")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add("${MediaStore.MediaColumns.IS_PENDING} = 0")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    add("${MediaStore.MediaColumns.IS_TRASHED} = 0")
+                }
+            }.joinToString(" AND ")
             try {
                 context.contentResolver.query(
                     collection,
@@ -125,11 +138,15 @@ class LocalVideoScanner(private val context: Context) {
             }
         }.toTypedArray()
 
-        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            "${MediaStore.MediaColumns.IS_PENDING} = 0 AND ${MediaStore.Video.Media.SIZE} > 0"
-        } else {
-            "${MediaStore.Video.Media.SIZE} > 0"
-        }
+        val selection = buildList {
+            add("${MediaStore.Video.Media.SIZE} > 0")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add("${MediaStore.MediaColumns.IS_PENDING} = 0")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                add("${MediaStore.MediaColumns.IS_TRASHED} = 0")
+            }
+        }.joinToString(" AND ")
         val sortOrder = "${MediaStore.Video.Media.DATE_ADDED} DESC"
 
         try {
@@ -171,13 +188,13 @@ class LocalVideoScanner(private val context: Context) {
                         cursor.getString(relPathCol)?.trim()?.trimEnd('/')
                     } else null
 
-                    val durationMs = if (durationCol >= 0 && !cursor.isNull(durationCol)) {
+                    var durationMs = if (durationCol >= 0 && !cursor.isNull(durationCol)) {
                         cursor.getLong(durationCol)
                     } else 0L
-                    val width = if (widthCol >= 0 && !cursor.isNull(widthCol)) {
+                    var width = if (widthCol >= 0 && !cursor.isNull(widthCol)) {
                         cursor.getInt(widthCol)
                     } else 0
-                    val height = if (heightCol >= 0 && !cursor.isNull(heightCol)) {
+                    var height = if (heightCol >= 0 && !cursor.isNull(heightCol)) {
                         cursor.getInt(heightCol)
                     } else 0
                     val sizeBytes = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
@@ -186,6 +203,15 @@ class LocalVideoScanner(private val context: Context) {
                     val dateAddedSec = if (dateCol >= 0 && !cursor.isNull(dateCol)) {
                         cursor.getLong(dateCol)
                     } else 0L
+
+                    // MediaStore sometimes leaves DURATION = 0 for freshly downloaded/incomplete/broken files.
+                    // Probe via MediaMetadataRetriever: recover real duration if valid, or skip broken 0:00 stubs.
+                    if (durationMs <= 0L) {
+                        val probed = probePlayableVideo(contentUri) ?: continue
+                        durationMs = probed.durationMs
+                        if (width <= 0) width = probed.width
+                        if (height <= 0) height = probed.height
+                    }
 
                     val origin = normalizeOrigin(bucket, relPath)
                     val path = relPath ?: bucket ?: "Device Storage"
@@ -215,6 +241,51 @@ class LocalVideoScanner(private val context: Context) {
         }
 
         results
+    }
+
+    private data class ProbedVideoInfo(
+        val durationMs: Long,
+        val width: Int,
+        val height: Int
+    )
+
+    private fun probePlayableVideo(uri: Uri): ProbedVideoInfo? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            val opened = try {
+                retriever.setDataSource(context, uri)
+                true
+            } catch (_: Exception) {
+                try {
+                    context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                        retriever.setDataSource(pfd.fileDescriptor)
+                        true
+                    } ?: false
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            if (!opened) return null
+
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            if (durationMs <= 0L) return null
+
+            val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
+            if (hasVideo != null && !hasVideo.equals("yes", ignoreCase = true)) {
+                return null
+            }
+
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 0
+            ProbedVideoInfo(durationMs = durationMs, width = width, height = height)
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     private fun normalizeOrigin(bucket: String?, relPath: String?): String {

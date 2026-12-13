@@ -10,6 +10,8 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "veloplay_prefs")
@@ -41,6 +43,7 @@ class PlayerPreferencesRepository(private val context: Context) {
         val DELETE_AFTER_PLAY = booleanPreferencesKey("delete_after_play")
         val CINEMA_DARK_ONLY = booleanPreferencesKey("cinema_dark_only")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val LAST_SYNCED_MEDIA_VERSION = stringPreferencesKey("last_synced_media_version")
     }
 
     val preferences: Flow<PlayerPreferences> = context.dataStore.data.map { prefs ->
@@ -61,7 +64,7 @@ class PlayerPreferencesRepository(private val context: Context) {
             deleteAfterPlay = prefs[Keys.DELETE_AFTER_PLAY] ?: false,
             themeMode = resolvedTheme
         )
-    }
+    }.distinctUntilChanged()
 
     suspend fun setDefaultBaseSpeed(speed: Float) {
         context.dataStore.edit { it[Keys.DEFAULT_BASE_SPEED] = speed.coerceIn(0.25f, 2.0f) }
@@ -91,6 +94,20 @@ class PlayerPreferencesRepository(private val context: Context) {
         context.dataStore.edit {
             it[Keys.THEME_MODE] = mode.name
             it[Keys.CINEMA_DARK_ONLY] = (mode == AppThemeMode.DARK)
+        }
+    }
+
+    suspend fun getLastSyncedMediaVersion(): String? {
+        return runCatching { context.dataStore.data.first()[Keys.LAST_SYNCED_MEDIA_VERSION] }.getOrNull()
+    }
+
+    suspend fun setLastSyncedMediaVersion(version: String?) {
+        context.dataStore.edit { prefs ->
+            if (version == null) {
+                prefs.remove(Keys.LAST_SYNCED_MEDIA_VERSION)
+            } else {
+                prefs[Keys.LAST_SYNCED_MEDIA_VERSION] = version
+            }
         }
     }
 }

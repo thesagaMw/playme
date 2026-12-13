@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.media.AudioManager
 import android.os.Build
 import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -25,11 +26,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
@@ -93,6 +97,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -137,6 +142,7 @@ fun PlayerScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val view = LocalView.current
     val activity = context as? Activity
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
 
@@ -149,7 +155,11 @@ fun PlayerScreen(
 
     LaunchedEffect(state.pendingDeleteApproval) {
         val approval = state.pendingDeleteApproval ?: return@LaunchedEffect
-        deleteApprovalLauncher.launch(IntentSenderRequest.Builder(approval.intentSender).build())
+        runCatching {
+            deleteApprovalLauncher.launch(IntentSenderRequest.Builder(approval.intentSender).build())
+        }.onFailure {
+            viewModel.onSystemDeleteResult(false)
+        }
     }
 
     LaunchedEffect(state.exitAfterDeleteMessage) {
@@ -238,6 +248,24 @@ fun PlayerScreen(
         }
     }
 
+    // Keep screen awake only while video playback is active; release when paused, timed out, or exited
+    val keepScreenAwake = (state.isPlaying || state.isBuffering) &&
+        !state.isMissingFileError &&
+        state.errorMessage == null
+    DisposableEffect(activity, view, keepScreenAwake) {
+        view.keepScreenOn = keepScreenAwake
+        val window = activity?.window
+        if (keepScreenAwake) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            view.keepScreenOn = false
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     // Auto-hide controls after 3.2s when playing and no overlay sheet/dialog is open
     LaunchedEffect(
         state.isControlsVisible,
@@ -257,6 +285,11 @@ fun PlayerScreen(
             delay(3200L)
             viewModel.setControlsVisible(false)
         }
+    }
+
+    val configuration = LocalConfiguration.current
+    val isInPictureInPicture = remember(configuration, activity) {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (activity?.isInPictureInPictureMode == true)
     }
 
     BackHandler {
@@ -317,12 +350,17 @@ fun PlayerScreen(
             },
             onVolumeChange = { next ->
                 volumeRatio = next
-                val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                 audioManager.setStreamVolume(
                     AudioManager.STREAM_MUSIC,
                     (next * max).toInt().coerceIn(0, max),
                     0
                 )
+            },
+            onReadLiveVolumeRatio = {
+                val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                (cur.toFloat() / max.toFloat()).also { volumeRatio = it }
             }
         )
 
@@ -394,7 +432,7 @@ fun PlayerScreen(
 
         // Transient feedback pill for delete-after-play toggles or completed deletions
         AnimatedVisibility(
-            visible = state.statusBannerMessage != null,
+            visible = state.statusBannerMessage != null && !isInPictureInPicture,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -417,11 +455,12 @@ fun PlayerScreen(
 
         // Lock-only floating unlock button
         AnimatedVisibility(
-            visible = state.isLocked && state.isControlsVisible,
+            visible = state.isLocked && state.isControlsVisible && !isInPictureInPicture,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.CenterStart)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                 .padding(start = 20.dp)
         ) {
             Surface(
@@ -443,7 +482,7 @@ fun PlayerScreen(
 
         // Full Controls HUD
         AnimatedVisibility(
-            visible = state.isControlsVisible && !state.isLocked && !state.isHoldSpeedActive,
+            visible = state.isControlsVisible && !state.isLocked && !state.isHoldSpeedActive && !isInPictureInPicture,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -460,6 +499,7 @@ fun PlayerScreen(
                             )
                         )
                         .windowInsetsPadding(WindowInsets.statusBars)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Row(
@@ -537,10 +577,22 @@ fun PlayerScreen(
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null) {
                             IconButton(
                                 onClick = {
+                                    val vw = state.currentVideo?.width ?: 16
+                                    val vh = state.currentVideo?.height ?: 9
+                                    val ratio = if (vw > 0 && vh > 0) {
+                                        val raw = vw.toFloat() / vh.toFloat()
+                                        when {
+                                            raw > 2.35f -> Rational(235, 100)
+                                            raw < 0.45f -> Rational(45, 100)
+                                            else -> Rational(vw, vh)
+                                        }
+                                    } else {
+                                        Rational(16, 9)
+                                    }
                                     val params = PictureInPictureParams.Builder()
-                                        .setAspectRatio(Rational(16, 9))
+                                        .setAspectRatio(ratio)
                                         .build()
-                                    activity.enterPictureInPictureMode(params)
+                                    runCatching { activity.enterPictureInPictureMode(params) }
                                 },
                                 modifier = Modifier.testTag("player_pip_button")
                             ) {
@@ -660,6 +712,7 @@ fun PlayerScreen(
                             )
                         )
                         .windowInsetsPadding(WindowInsets.navigationBars)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     // Time labels + Icon-only Bookmarks button + Seekbar with Frame Thumbnail Preview
@@ -1034,13 +1087,28 @@ fun PlayerScreen(
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Sleep Timer", style = MaterialTheme.typography.titleLarge)
+                val remaining = state.sleepTimerRemainingSec
+                Text(
+                    text = when {
+                        remaining != null -> "Sleep Timer • ${formatDuration(remaining * 1000L)} left"
+                        state.sleepAtEndOfVideo -> "Sleep Timer • End of video"
+                        else -> "Sleep Timer"
+                    },
+                    style = MaterialTheme.typography.titleLarge
+                )
                 listOf(
                     null to "Off",
                     15 to "15 minutes",
                     30 to "30 minutes",
                     60 to "60 minutes"
                 ).forEach { (mins, label) ->
+                    val isSelected = if (mins == null) {
+                        state.sleepTimerRemainingSec == null && !state.sleepAtEndOfVideo
+                    } else {
+                        state.sleepTimerSelectedMinutes == mins &&
+                            state.sleepTimerRemainingSec != null &&
+                            !state.sleepAtEndOfVideo
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1049,13 +1117,12 @@ fun PlayerScreen(
                                 viewModel.setSleepTimerMinutes(mins)
                                 showSleepSheet = false
                             }
-                            .padding(vertical = 10.dp, horizontal = 8.dp),
+                            .padding(vertical = 10.dp, horizontal = 8.dp)
+                            .testTag(if (mins == null) "sleep_timer_off" else "sleep_timer_$mins"),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadioButton(
-                            selected = if (mins == null) {
-                                state.sleepTimerRemainingSec == null && !state.sleepAtEndOfVideo
-                            } else false,
+                            selected = isSelected,
                             onClick = null
                         )
                         Spacer(modifier = Modifier.width(10.dp))
@@ -1070,7 +1137,8 @@ fun PlayerScreen(
                             viewModel.setSleepAtEndOfVideo()
                             showSleepSheet = false
                         }
-                        .padding(vertical = 10.dp, horizontal = 8.dp),
+                        .padding(vertical = 10.dp, horizontal = 8.dp)
+                        .testTag("sleep_timer_end_of_video"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     RadioButton(selected = state.sleepAtEndOfVideo, onClick = null)
@@ -1192,8 +1260,8 @@ fun PlayerScreen(
             onDismiss = {
                 showAddEditBookmarkDialog = false
                 editingBookmark = null
-                if (resumePlaybackAfterBookmarkDialog && !viewModel.uiState.value.isPlaying) {
-                    viewModel.togglePlayPause()
+                if (resumePlaybackAfterBookmarkDialog) {
+                    viewModel.play()
                 }
                 resumePlaybackAfterBookmarkDialog = false
             },
@@ -1213,8 +1281,8 @@ fun PlayerScreen(
                 }
                 showAddEditBookmarkDialog = false
                 editingBookmark = null
-                if (resumePlaybackAfterBookmarkDialog && !viewModel.uiState.value.isPlaying) {
-                    viewModel.togglePlayPause()
+                if (resumePlaybackAfterBookmarkDialog) {
+                    viewModel.play()
                 }
                 resumePlaybackAfterBookmarkDialog = false
             }

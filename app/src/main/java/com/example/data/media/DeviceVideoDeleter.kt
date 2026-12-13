@@ -4,6 +4,7 @@ import android.app.RecoverableSecurityException
 import android.content.ContentResolver
 import android.content.Context
 import android.content.IntentSender
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
@@ -138,8 +139,17 @@ class DeviceVideoDeleter(
 
             if (approval.isBulkMediaStoreRequest) {
                 approval.videosToDelete.forEach { video ->
-                    deleteCachedThumbnail(video.thumbnailPath)
-                    completedIds.add(video.id)
+                    val uri = runCatching { Uri.parse(video.uriString) }.getOrNull()
+                    val resolvedUri = if (uri != null) {
+                        resolveDeletableMediaStoreUri(video, uri) ?: uri
+                    } else null
+                    val stillExists = resolvedUri != null && localVideoScanner.isUriReadable(resolvedUri)
+                    if (!stillExists) {
+                        deleteCachedThumbnail(video.thumbnailPath)
+                        completedIds.add(video.id)
+                    } else {
+                        blocked.add(video.titleWithoutExt)
+                    }
                 }
                 return@withContext DeviceDeleteOutcome.Completed(
                     deletedIds = completedIds.distinct(),
@@ -203,8 +213,12 @@ class DeviceVideoDeleter(
         if (uri.scheme == ContentResolver.SCHEME_FILE) {
             val path = uri.path ?: return SingleAttempt.DeletedDirectly
             val file = File(path)
-            if (!file.exists()) return SingleAttempt.DeletedDirectly
+            if (!file.exists()) {
+                notifyMediaScannerIfExternal(path)
+                return SingleAttempt.DeletedDirectly
+            }
             return if (runCatching { file.delete() }.getOrDefault(false) || !file.exists()) {
+                notifyMediaScannerIfExternal(path)
                 SingleAttempt.DeletedDirectly
             } else {
                 SingleAttempt.BlockedExternal
@@ -229,19 +243,31 @@ class DeviceVideoDeleter(
         }
 
         if (DocumentsContract.isDocumentUri(context, uri)) {
+            val mediaUriBeforeDelete = resolveDeletableMediaStoreUri(video, uri)
             val docDeleted = runCatching {
                 DocumentsContract.deleteDocument(resolver, uri)
             }.getOrDefault(false)
             if (docDeleted || !localVideoScanner.isUriReadable(uri)) {
+                if (mediaUriBeforeDelete != null && !localVideoScanner.isUriReadable(mediaUriBeforeDelete)) {
+                    runCatching { resolver.delete(mediaUriBeforeDelete, null, null) }
+                }
                 return SingleAttempt.DeletedDirectly
             }
-            val mediaUri = resolveDeletableMediaStoreUri(video, uri)
+            val mediaUri = mediaUriBeforeDelete
                 ?: return SingleAttempt.BlockedExternal
             return attemptDeleteMediaStoreUri(mediaUri)
         }
 
         val resolvedMediaUri = resolveDeletableMediaStoreUri(video, uri) ?: uri
         return attemptDeleteMediaStoreUri(resolvedMediaUri)
+    }
+
+    private fun notifyMediaScannerIfExternal(path: String) {
+        if (!path.startsWith(context.filesDir.absolutePath)) {
+            runCatching {
+                MediaScannerConnection.scanFile(context, arrayOf(path), null, null)
+            }
+        }
     }
 
     private fun attemptDeleteMediaStoreUri(targetUri: Uri): SingleAttempt {

@@ -141,4 +141,39 @@ class SmartPlaylistFilterTest {
         val positions = com.example.ui.library.buildPercentSkipPositions(durationMs = 100_000L)
         assertEquals(listOf(0L, 20_000L, 40_000L, 60_000L, 80_000L), positions)
     }
+
+    @Test
+    fun percentSkipPositions_handlesZeroShortAndOutOfRangePercentages() {
+        assertEquals(
+            listOf(0L, 0L, 0L, 0L, 0L),
+            com.example.ui.library.buildPercentSkipPositions(durationMs = 0L)
+        )
+        assertEquals(
+            listOf(0L, 1_000L, 2_000L, 3_000L, 4_000L),
+            com.example.ui.library.buildPercentSkipPositions(durationMs = 5_000L)
+        )
+        assertEquals(
+            listOf(0L, 50_000L, 99_000L),
+            com.example.ui.library.buildPercentSkipPositions(
+                durationMs = 100_000L,
+                percentages = listOf(-10, 50, 120)
+            )
+        )
+    }
+
+    @Test
+    fun formatFileSize_formatsBytesAcrossUnits() {
+        assertEquals("—", com.example.util.formatFileSize(0L))
+        assertEquals("—", com.example.util.formatFileSize(-512L))
+        assertEquals("500 KB", com.example.util.formatFileSize(500L * 1024L))
+        assertEquals("2.5 MB", com.example.util.formatFileSize((2.5 * 1024.0 * 1024.0).toLong()))
+        assertEquals("1.5 GB", com.example.util.formatFileSize((1.5 * 1024.0 * 1024.0 * 1024.0).toLong()))
+    }
+
+    @Test
+    fun formatSignedDelta_formatsPositiveZeroAndNegativeOffsets() {
+        assertEquals("+0:00", com.example.util.formatSignedDelta(0L))
+        assertEquals("+0:15", com.example.util.formatSignedDelta(15_000L))
+        assertEquals("-1:05", com.example.util.formatSignedDelta(-65_000L))
+    }
 }

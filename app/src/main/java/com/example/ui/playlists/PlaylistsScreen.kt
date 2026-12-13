@@ -39,6 +39,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -124,7 +125,26 @@ fun PlaylistsScreen(
         Spacer(modifier = Modifier.height(12.dp))
 
         val totalCount = state.smartPlaylists.size + state.manualPlaylists.size
-        if (totalCount == 0) {
+        if (totalCount == 0 && state.totalPlaylistCount > 0 && state.searchQuery.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "No playlists match \"${state.searchQuery.trim()}\"",
+                        style = MaterialTheme.typography.titleMedium,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    TextButton(onClick = { viewModel.onSearchQueryChange("") }) {
+                        Text("Clear Search")
+                    }
+                }
+            }
+        } else if (totalCount == 0) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -433,7 +453,7 @@ private fun PlaylistCard(
                 Surface(
                     shape = CircleShape,
                     color = accent.copy(alpha = 0.18f),
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     IconButton(onClick = onPlay) {
                         Icon(

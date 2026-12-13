@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
@@ -148,7 +149,11 @@ fun LibraryScreen(
 
     LaunchedEffect(state.pendingDeleteApproval) {
         val approval = state.pendingDeleteApproval ?: return@LaunchedEffect
-        deleteApprovalLauncher.launch(IntentSenderRequest.Builder(approval.intentSender).build())
+        runCatching {
+            deleteApprovalLauncher.launch(IntentSenderRequest.Builder(approval.intentSender).build())
+        }.onFailure {
+            viewModel.onSystemDeleteResult(false)
+        }
     }
 
     // Auto-request permission on first launch to automatically scan local videos
@@ -258,8 +263,8 @@ fun LibraryScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = if (state.isScanning && state.allVideos.isEmpty()) {
-                            "Scanning local videos..."
+                        text = if (!state.isCacheLoaded || (state.isScanning && state.allVideos.isEmpty())) {
+                            "Loading local library..."
                         } else {
                             "${state.allVideos.size} local video${if (state.allVideos.size == 1) "" else "s"} • ${state.originSummaries.size} origin${if (state.originSummaries.size == 1) "" else "s"}"
                         },
@@ -343,7 +348,24 @@ fun LibraryScreen(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        if (state.allVideos.isEmpty()) {
+        if (!state.isCacheLoaded && state.allVideos.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = 24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(modifier = Modifier.size(36.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Loading video library...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else if (state.allVideos.isEmpty()) {
             // Empty Library State
             Box(
                 modifier = Modifier
@@ -622,7 +644,7 @@ fun LibraryScreen(
                     itemsIndexed(
                         items = state.filteredVideos,
                         key = { _, v -> v.id }
-                    ) { index, video ->
+                    ) { _, video ->
                         VideoGridCard(
                             video = video,
                             isSelected = video.id in state.selectedVideoIds,
@@ -632,8 +654,11 @@ fun LibraryScreen(
                                     viewModel.toggleSelection(video.id)
                                 } else {
                                     previewController.stop()
+                                    val currentList = state.filteredVideos
+                                    val resolvedIdx = currentList.indexOfFirst { it.id == video.id }
+                                    val queue = if (resolvedIdx >= 0) currentList else listOf(video)
                                     val title = state.selectedOrigin ?: "Library"
-                                    onPlayQueue(state.filteredVideos, index, title)
+                                    onPlayQueue(queue, resolvedIdx.coerceAtLeast(0), title)
                                 }
                             },
                             onLongClick = { viewModel.toggleSelection(video.id) }
@@ -646,16 +671,17 @@ fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    if (!hasActiveFilter && !state.favoritesOnly && state.lastPlayedVideo != null) {
+                    val lastPlayed = state.lastPlayedVideo
+                    if (!hasActiveFilter && !state.favoritesOnly && lastPlayed != null) {
                         item(key = "continue_watching") {
                             ContinueWatchingCard(
-                                video = state.lastPlayedVideo!!,
+                                video = lastPlayed,
                                 onResume = {
                                     previewController.stop()
-                                    val idx = state.filteredVideos.indexOfFirst {
-                                        it.id == state.lastPlayedVideo?.id
-                                    }.coerceAtLeast(0)
-                                    onPlayQueue(state.filteredVideos, idx, "Library")
+                                    val currentList = state.filteredVideos
+                                    val idx = currentList.indexOfFirst { it.id == lastPlayed.id }
+                                    val queue = if (idx >= 0) currentList else listOf(lastPlayed)
+                                    onPlayQueue(queue, idx.coerceAtLeast(0), "Library")
                                 }
                             )
                         }
@@ -664,7 +690,7 @@ fun LibraryScreen(
                     itemsIndexed(
                         items = state.filteredVideos,
                         key = { _, v -> v.id }
-                    ) { index, video ->
+                    ) { _, video ->
                         VideoListCard(
                             video = video,
                             isSelected = video.id in state.selectedVideoIds,
@@ -674,8 +700,11 @@ fun LibraryScreen(
                                     viewModel.toggleSelection(video.id)
                                 } else {
                                     previewController.stop()
+                                    val currentList = state.filteredVideos
+                                    val resolvedIdx = currentList.indexOfFirst { it.id == video.id }
+                                    val queue = if (resolvedIdx >= 0) currentList else listOf(video)
                                     val title = state.selectedOrigin ?: "Library"
-                                    onPlayQueue(state.filteredVideos, index, title)
+                                    onPlayQueue(queue, resolvedIdx.coerceAtLeast(0), title)
                                 }
                             },
                             onLongClick = { viewModel.toggleSelection(video.id) },
@@ -733,8 +762,8 @@ fun LibraryScreen(
 
     // Edit Video Name & Origin Dialog
     editingVideo?.let { video ->
-        var nameInput by remember { mutableStateOf(video.displayName) }
-        var originInput by remember { mutableStateOf(video.sourceOrigin) }
+        var nameInput by remember(video.id) { mutableStateOf(video.displayName) }
+        var originInput by remember(video.id) { mutableStateOf(video.sourceOrigin) }
         AlertDialog(
             onDismissRequest = { editingVideo = null },
             title = { Text("Edit Video Name & Origin") },
@@ -1116,6 +1145,10 @@ private fun VideoGridCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
+    val progress = if (video.durationMs > 0L && video.lastPositionMs > 1500L) {
+        (video.lastPositionMs.toFloat() / video.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = if (isSelected) {
@@ -1133,6 +1166,7 @@ private fun VideoGridCard(
                 onClick = onClick,
                 onLongClick = onLongClick
             )
+            .testTag("video_grid_card_${video.id}")
     ) {
         Column {
             VideoThumbnailWithPreview(
@@ -1154,6 +1188,38 @@ private fun VideoGridCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "Selected",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .size(22.dp)
+                    )
+                } else if (video.isFavorite) {
+                    Icon(
+                        imageVector = Icons.Rounded.Favorite,
+                        contentDescription = "Favorite",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .size(18.dp)
+                    )
+                }
+                if (progress > 0f) {
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(3.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = Color.White.copy(alpha = 0.25f)
                     )
                 }
             }

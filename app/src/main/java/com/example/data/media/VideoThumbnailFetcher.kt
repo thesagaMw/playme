@@ -82,12 +82,15 @@ class VideoUriThumbnailFetcher(
     }
 
     class Factory(private val context: Context) : Fetcher.Factory<Uri> {
+        private val imageExtensions = setOf(
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".heic", ".heif", ".avif"
+        )
+
         override fun create(data: Uri, options: Options, imageLoader: ImageLoader): Fetcher? {
             if (data.scheme != "content" && data.scheme != "file") return null
-            val mime = runCatching { context.contentResolver.getType(data) }.getOrNull().orEmpty()
-            val isVideoContent = mime.startsWith("video/") ||
-                data.toString().contains("/video/")
-            return if (isVideoContent) VideoUriThumbnailFetcher(context.applicationContext, data) else null
+            val path = data.path.orEmpty().lowercase()
+            if (imageExtensions.any { path.endsWith(it) }) return null
+            return VideoUriThumbnailFetcher(context.applicationContext, data)
         }
     }
 }

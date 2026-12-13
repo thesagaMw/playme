@@ -1,6 +1,7 @@
 package com.example.ui.library
 
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -42,6 +43,7 @@ data class LibraryUiState(
     val selectedVideoIds: Set<Long> = emptySet(),
     val isImporting: Boolean = false,
     val isScanning: Boolean = false,
+    val isCacheLoaded: Boolean = false,
     val hasScanPermission: Boolean = false,
     val hasRequestedPermissionOnce: Boolean = false,
     val confirmDeleteVideos: List<VideoEntity>? = null,
@@ -68,6 +70,9 @@ private data class FilterParams(
 class LibraryViewModel(
     private val repository: VideoLibraryRepository
 ) : ViewModel() {
+
+    private var lastIncrementalCheckElapsedMs: Long = 0L
+    private var isScanJobRunning: Boolean = false
 
     private val filterParams = MutableStateFlow(
         FilterParams(
@@ -135,6 +140,7 @@ class LibraryViewModel(
             selectedVideoIds = params.selectedVideoIds,
             isImporting = params.isImporting,
             isScanning = params.isScanning,
+            isCacheLoaded = true,
             hasScanPermission = params.hasScanPermission,
             hasRequestedPermissionOnce = params.hasRequestedPermissionOnce,
             confirmDeleteVideos = params.confirmDeleteVideos,
@@ -149,7 +155,7 @@ class LibraryViewModel(
 
     init {
         if (repository.hasVideoPermission()) {
-            scanLocalVideos(showUpToDateMessage = false)
+            scanLocalVideos(showUpToDateMessage = false, force = false)
         }
     }
 
@@ -167,33 +173,44 @@ class LibraryViewModel(
             )
         }
         if (granted) {
-            scanLocalVideos(showUpToDateMessage = false)
+            scanLocalVideos(showUpToDateMessage = false, force = true)
         }
     }
 
     fun syncOnResume() {
         val granted = repository.hasVideoPermission()
         filterParams.update { it.copy(hasScanPermission = granted) }
-        if (granted && !filterParams.value.isScanning) {
-            scanLocalVideos(showUpToDateMessage = false)
+        val now = SystemClock.elapsedRealtime()
+        if (granted && !isScanJobRunning && now - lastIncrementalCheckElapsedMs >= 4_000L) {
+            scanLocalVideos(showUpToDateMessage = false, force = false)
         }
     }
 
-    fun scanLocalVideos(showUpToDateMessage: Boolean = true) {
-        if (filterParams.value.isScanning) return
+    fun scanLocalVideos(showUpToDateMessage: Boolean = true, force: Boolean = true) {
+        if (isScanJobRunning || filterParams.value.isScanning) return
+        isScanJobRunning = true
+        lastIncrementalCheckElapsedMs = SystemClock.elapsedRealtime()
+        val showProgress = force || uiState.value.allVideos.isEmpty()
         viewModelScope.launch {
-            filterParams.update { it.copy(isScanning = true) }
-            val addedCount = repository.scanAndSyncDeviceVideos()
-            val message = when {
-                addedCount > 0 -> "Loaded $addedCount new local video${if (addedCount == 1) "" else "s"}"
-                showUpToDateMessage -> "Local video library is up to date"
-                else -> null
-            }
-            filterParams.update {
-                it.copy(
-                    isScanning = false,
-                    statusMessage = message
-                )
+            try {
+                if (showProgress) {
+                    filterParams.update { it.copy(isScanning = true) }
+                }
+                val addedCount = repository.scanAndSyncDeviceVideos(force = force)
+                val message = when {
+                    addedCount > 0 -> "Loaded $addedCount new local video${if (addedCount == 1) "" else "s"}"
+                    showUpToDateMessage -> "Local video library is up to date"
+                    else -> null
+                }
+                filterParams.update {
+                    it.copy(
+                        isScanning = false,
+                        statusMessage = message ?: it.statusMessage
+                    )
+                }
+            } finally {
+                isScanJobRunning = false
+                filterParams.update { it.copy(isScanning = false) }
             }
         }
     }
