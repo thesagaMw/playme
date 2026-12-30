@@ -24,13 +24,12 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderSpecial
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,6 +61,9 @@ import com.example.R
 import com.example.data.local.VideoEntity
 import com.example.data.repository.PlaylistWithVideos
 import com.example.ui.components.CompactSearchField
+import com.example.ui.components.StyledDropdownDivider
+import com.example.ui.components.StyledDropdownMenu
+import com.example.ui.components.StyledDropdownMenuItem
 import com.example.ui.theme.PlaylistAccents
 import com.example.util.formatDuration
 
@@ -473,26 +475,23 @@ private fun PlaylistCard(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                DropdownMenu(
+                StyledDropdownMenu(
                     expanded = showMenu,
                     onDismissRequest = { showMenu = false }
                 ) {
-                    DropdownMenuItem(
-                        text = { Text(if (item.playlist.isSmart) "Edit Rules" else "Rename / Edit") },
+                    StyledDropdownMenuItem(
+                        text = if (item.playlist.isSmart) "Edit Rules" else "Rename / Edit",
+                        leadingIcon = Icons.Rounded.Edit,
                         onClick = {
                             showMenu = false
                             onEdit()
                         }
                     )
-                    DropdownMenuItem(
-                        text = { Text("Delete Playlist", color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Rounded.DeleteOutline,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        },
+                    StyledDropdownDivider()
+                    StyledDropdownMenuItem(
+                        text = "Delete Playlist",
+                        leadingIcon = Icons.Rounded.DeleteOutline,
+                        destructive = true,
                         onClick = {
                             showMenu = false
                             onDelete()

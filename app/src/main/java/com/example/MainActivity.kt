@@ -123,7 +123,10 @@ private fun PlayMeApp(
     val currentDestination = backStackEntry?.destination
 
     val libraryViewModel: LibraryViewModel = viewModel(
-        factory = LibraryViewModel.provideFactory(container.videoLibraryRepository)
+        factory = LibraryViewModel.provideFactory(
+            repository = container.videoLibraryRepository,
+            preferencesRepository = container.preferencesRepository
+        )
     )
     val playlistsViewModel: PlaylistsViewModel = viewModel(
         factory = PlaylistsViewModel.provideFactory(container.videoLibraryRepository)

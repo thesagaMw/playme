@@ -176,4 +176,34 @@ class SmartPlaylistFilterTest {
         assertEquals("+0:15", com.example.util.formatSignedDelta(15_000L))
         assertEquals("-1:05", com.example.util.formatSignedDelta(-65_000L))
     }
+
+    @Test
+    fun sortVideos_durationAscPutsShortestFirstAndUnknownLast() {
+        val withUnknown = sampleVideos + VideoEntity(
+            id = 4L,
+            uriString = "content://media/4",
+            displayName = "Unknown_Duration.mp4",
+            titleWithoutExt = "Unknown_Duration",
+            sourceOrigin = "Downloads",
+            sourcePath = "Download",
+            durationMs = 0L,
+            width = 1280,
+            height = 720,
+            sizeBytes = 1_000_000L
+        )
+        val sorted = com.example.ui.library.LibraryViewModel.sortVideos(
+            videos = withUnknown,
+            sortOrder = com.example.data.preferences.VideoSortOrder.DURATION_ASC
+        )
+        assertEquals(listOf(2L, 3L, 1L, 4L), sorted.map { it.id })
+    }
+
+    @Test
+    fun sortVideos_durationDescPutsLongestFirst() {
+        val sorted = com.example.ui.library.LibraryViewModel.sortVideos(
+            videos = sampleVideos,
+            sortOrder = com.example.data.preferences.VideoSortOrder.DURATION_DESC
+        )
+        assertEquals(listOf(1L, 3L, 2L), sorted.map { it.id })
+    }
 }

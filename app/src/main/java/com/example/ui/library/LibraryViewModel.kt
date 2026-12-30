@@ -10,6 +10,8 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.local.VideoEntity
 import com.example.data.media.DeviceDeleteOutcome
 import com.example.data.media.PendingDeleteApproval
+import com.example.data.preferences.PlayerPreferencesRepository
+import com.example.data.preferences.VideoSortOrder
 import com.example.data.repository.OriginSummary
 import com.example.data.repository.PlaylistWithVideos
 import com.example.data.repository.VideoLibraryRepository
@@ -17,17 +19,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-
-enum class VideoSortOrder(val label: String) {
-    DATE_NEWEST("Newest Added"),
-    NAME_ASC("Name (A–Z)"),
-    NAME_DESC("Name (Z–A)"),
-    DURATION_DESC("Longest First"),
-    ORIGIN("Source Origin")
-}
 
 data class LibraryUiState(
     val allVideos: List<VideoEntity> = emptyList(),
@@ -55,7 +51,6 @@ private data class FilterParams(
     val searchQuery: String,
     val selectedOrigin: String?,
     val favoritesOnly: Boolean,
-    val sortOrder: VideoSortOrder,
     val isGridMode: Boolean,
     val selectedVideoIds: Set<Long>,
     val isImporting: Boolean,
@@ -67,8 +62,16 @@ private data class FilterParams(
     val statusMessage: String?
 )
 
+private data class LibraryDataSnapshot(
+    val videos: List<VideoEntity>,
+    val origins: List<OriginSummary>,
+    val lastPlayed: VideoEntity?,
+    val playlists: List<PlaylistWithVideos>
+)
+
 class LibraryViewModel(
-    private val repository: VideoLibraryRepository
+    private val repository: VideoLibraryRepository,
+    private val preferencesRepository: PlayerPreferencesRepository
 ) : ViewModel() {
 
     private var lastIncrementalCheckElapsedMs: Long = 0L
@@ -79,7 +82,6 @@ class LibraryViewModel(
             searchQuery = "",
             selectedOrigin = null,
             favoritesOnly = false,
-            sortOrder = VideoSortOrder.DATE_NEWEST,
             isGridMode = false,
             selectedVideoIds = emptySet(),
             isImporting = false,
@@ -92,14 +94,30 @@ class LibraryViewModel(
         )
     )
 
-    val uiState: StateFlow<LibraryUiState> = combine(
+    private val sortOrderFlow = preferencesRepository.preferences
+        .map { it.librarySortOrder }
+        .distinctUntilChanged()
+
+    private val libraryDataFlow = combine(
         repository.allVideos,
         repository.distinctOrigins,
         repository.lastPlayedVideo,
-        repository.allPlaylistsWithVideos,
-        filterParams
-    ) { videos, origins, lastPlayed, playlists, params ->
-        val filtered = videos
+        repository.allPlaylistsWithVideos
+    ) { videos, origins, lastPlayed, playlists ->
+        LibraryDataSnapshot(
+            videos = videos,
+            origins = origins,
+            lastPlayed = lastPlayed,
+            playlists = playlists
+        )
+    }
+
+    val uiState: StateFlow<LibraryUiState> = combine(
+        libraryDataFlow,
+        filterParams,
+        sortOrderFlow
+    ) { data, params, sortOrder ->
+        val filtered = data.videos
             .filter { video ->
                 val matchesName = if (params.searchQuery.isBlank()) {
                     true
@@ -114,28 +132,18 @@ class LibraryViewModel(
                 val matchesFav = !params.favoritesOnly || video.isFavorite
                 matchesName && matchesOrigin && matchesFav
             }
-            .let { list ->
-                when (params.sortOrder) {
-                    VideoSortOrder.DATE_NEWEST -> list.sortedByDescending { it.dateAddedMs }
-                    VideoSortOrder.NAME_ASC -> list.sortedBy { it.displayName.lowercase() }
-                    VideoSortOrder.NAME_DESC -> list.sortedByDescending { it.displayName.lowercase() }
-                    VideoSortOrder.DURATION_DESC -> list.sortedByDescending { it.durationMs }
-                    VideoSortOrder.ORIGIN -> list.sortedWith(
-                        compareBy({ it.sourceOrigin.lowercase() }, { it.displayName.lowercase() })
-                    )
-                }
-            }
+            .let { list -> sortVideos(list, sortOrder) }
 
         LibraryUiState(
-            allVideos = videos,
+            allVideos = data.videos,
             filteredVideos = filtered,
-            originSummaries = origins,
-            lastPlayedVideo = lastPlayed,
-            playlists = playlists,
+            originSummaries = data.origins,
+            lastPlayedVideo = data.lastPlayed,
+            playlists = data.playlists,
             searchQuery = params.searchQuery,
             selectedOrigin = params.selectedOrigin,
             favoritesOnly = params.favoritesOnly,
-            sortOrder = params.sortOrder,
+            sortOrder = sortOrder,
             isGridMode = params.isGridMode,
             selectedVideoIds = params.selectedVideoIds,
             isImporting = params.isImporting,
@@ -230,7 +238,9 @@ class LibraryViewModel(
     }
 
     fun setSortOrder(order: VideoSortOrder) {
-        filterParams.update { it.copy(sortOrder = order) }
+        viewModelScope.launch {
+            preferencesRepository.setLibrarySortOrder(order)
+        }
     }
 
     fun toggleGridMode() {
@@ -454,9 +464,34 @@ class LibraryViewModel(
     }
 
     companion object {
-        fun provideFactory(repository: VideoLibraryRepository): ViewModelProvider.Factory =
+        fun sortVideos(videos: List<VideoEntity>, sortOrder: VideoSortOrder): List<VideoEntity> {
+            return when (sortOrder) {
+                VideoSortOrder.DATE_NEWEST -> videos.sortedByDescending { it.dateAddedMs }
+                VideoSortOrder.NAME_ASC -> videos.sortedBy { it.displayName.lowercase() }
+                VideoSortOrder.NAME_DESC -> videos.sortedByDescending { it.displayName.lowercase() }
+                VideoSortOrder.DURATION_ASC -> videos.sortedWith(
+                    compareBy(
+                        { if (it.durationMs > 0L) 0 else 1 },
+                        { it.durationMs },
+                        { it.displayName.lowercase() }
+                    )
+                )
+                VideoSortOrder.DURATION_DESC -> videos.sortedWith(
+                    compareByDescending<VideoEntity> { it.durationMs }
+                        .thenBy { it.displayName.lowercase() }
+                )
+                VideoSortOrder.ORIGIN -> videos.sortedWith(
+                    compareBy({ it.sourceOrigin.lowercase() }, { it.displayName.lowercase() })
+                )
+            }
+        }
+
+        fun provideFactory(
+            repository: VideoLibraryRepository,
+            preferencesRepository: PlayerPreferencesRepository
+        ): ViewModelProvider.Factory =
             viewModelFactory {
-                initializer { LibraryViewModel(repository) }
+                initializer { LibraryViewModel(repository, preferencesRepository) }
             }
     }
 }

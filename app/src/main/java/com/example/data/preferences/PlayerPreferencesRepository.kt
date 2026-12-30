@@ -22,6 +22,15 @@ enum class AppThemeMode(val label: String) {
     SYSTEM("System")
 }
 
+enum class VideoSortOrder(val label: String) {
+    DATE_NEWEST("Newest Added"),
+    NAME_ASC("Name (A–Z)"),
+    NAME_DESC("Name (Z–A)"),
+    DURATION_ASC("Shortest First"),
+    DURATION_DESC("Longest First"),
+    ORIGIN("Source Origin")
+}
+
 data class PlayerPreferences(
     val defaultBaseSpeed: Float = 1.0f,
     val holdStartSpeed: Float = 1.75f,
@@ -29,7 +38,8 @@ data class PlayerPreferences(
     val autoPlayNext: Boolean = true,
     val rememberPosition: Boolean = true,
     val deleteAfterPlay: Boolean = false,
-    val themeMode: AppThemeMode = AppThemeMode.DARK
+    val themeMode: AppThemeMode = AppThemeMode.DARK,
+    val librarySortOrder: VideoSortOrder = VideoSortOrder.DATE_NEWEST
 )
 
 class PlayerPreferencesRepository(private val context: Context) {
@@ -43,6 +53,7 @@ class PlayerPreferencesRepository(private val context: Context) {
         val DELETE_AFTER_PLAY = booleanPreferencesKey("delete_after_play")
         val CINEMA_DARK_ONLY = booleanPreferencesKey("cinema_dark_only")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val LIBRARY_SORT_ORDER = stringPreferencesKey("library_sort_order")
         val LAST_SYNCED_MEDIA_VERSION = stringPreferencesKey("last_synced_media_version")
     }
 
@@ -55,6 +66,10 @@ class PlayerPreferencesRepository(private val context: Context) {
             AppThemeMode.DARK
         }
 
+        val resolvedSortOrder = prefs[Keys.LIBRARY_SORT_ORDER]?.let { raw ->
+            runCatching { VideoSortOrder.valueOf(raw) }.getOrNull()
+        } ?: VideoSortOrder.DATE_NEWEST
+
         PlayerPreferences(
             defaultBaseSpeed = prefs[Keys.DEFAULT_BASE_SPEED] ?: 1.0f,
             holdStartSpeed = prefs[Keys.HOLD_START_SPEED] ?: 1.75f,
@@ -62,7 +77,8 @@ class PlayerPreferencesRepository(private val context: Context) {
             autoPlayNext = prefs[Keys.AUTO_PLAY_NEXT] ?: true,
             rememberPosition = prefs[Keys.REMEMBER_POSITION] ?: true,
             deleteAfterPlay = prefs[Keys.DELETE_AFTER_PLAY] ?: false,
-            themeMode = resolvedTheme
+            themeMode = resolvedTheme,
+            librarySortOrder = resolvedSortOrder
         )
     }.distinctUntilChanged()
 
@@ -95,6 +111,10 @@ class PlayerPreferencesRepository(private val context: Context) {
             it[Keys.THEME_MODE] = mode.name
             it[Keys.CINEMA_DARK_ONLY] = (mode == AppThemeMode.DARK)
         }
+    }
+
+    suspend fun setLibrarySortOrder(order: VideoSortOrder) {
+        context.dataStore.edit { it[Keys.LIBRARY_SORT_ORDER] = order.name }
     }
 
     suspend fun getLastSyncedMediaVersion(): String? {

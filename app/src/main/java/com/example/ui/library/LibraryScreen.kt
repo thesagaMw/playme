@@ -47,18 +47,21 @@ import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SortByAlpha
+import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material.icons.rounded.Timelapse
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -85,6 +88,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -100,7 +104,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.VideoEntity
+import com.example.data.preferences.VideoSortOrder
 import com.example.ui.components.CompactSearchField
+import com.example.ui.components.StyledDropdownDivider
+import com.example.ui.components.StyledDropdownMenu
+import com.example.ui.components.StyledDropdownMenuItem
 import com.example.ui.playlists.AddToPlaylistSheet
 import com.example.ui.playlists.CreateEditPlaylistSheet
 import com.example.util.formatDuration
@@ -302,23 +310,24 @@ fun LibraryScreen(
                                     contentDescription = "Add videos"
                                 )
                             }
-                            DropdownMenu(
+                            StyledDropdownMenu(
                                 expanded = showImportMenu,
-                                onDismissRequest = { showImportMenu = false }
+                                onDismissRequest = { showImportMenu = false },
+                                header = "Add videos"
                             ) {
                                 if (!state.hasScanPermission) {
-                                    DropdownMenuItem(
-                                        text = { Text("Scan Device Videos") },
-                                        leadingIcon = { Icon(Icons.Rounded.VideoLibrary, contentDescription = null) },
+                                    StyledDropdownMenuItem(
+                                        text = "Scan Device Videos",
+                                        leadingIcon = Icons.Rounded.VideoLibrary,
                                         onClick = {
                                             showImportMenu = false
                                             permissionLauncher.launch(viewModel.requiredVideoPermission())
                                         }
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text("Pick from Gallery") },
-                                    leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, contentDescription = null) },
+                                StyledDropdownMenuItem(
+                                    text = "Pick from Gallery",
+                                    leadingIcon = Icons.Rounded.PhotoLibrary,
                                     onClick = {
                                         showImportMenu = false
                                         galleryPickerLauncher.launch(
@@ -326,9 +335,9 @@ fun LibraryScreen(
                                         )
                                     }
                                 )
-                                DropdownMenuItem(
-                                    text = { Text("Browse Files & Folders") },
-                                    leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
+                                StyledDropdownMenuItem(
+                                    text = "Browse Files & Folders",
+                                    leadingIcon = Icons.Rounded.FolderOpen,
                                     onClick = {
                                         showImportMenu = false
                                         documentPickerLauncher.launch(arrayOf("video/*"))
@@ -476,26 +485,21 @@ fun LibraryScreen(
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = "Sort videos")
                     }
-                    DropdownMenu(
+                    StyledDropdownMenu(
                         expanded = showSortMenu,
-                        onDismissRequest = { showSortMenu = false }
+                        onDismissRequest = { showSortMenu = false },
+                        header = "Sort library"
                     ) {
                         VideoSortOrder.entries.forEach { order ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = order.label,
-                                        color = if (state.sortOrder == order) {
-                                            MaterialTheme.colorScheme.primary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        }
-                                    )
-                                },
+                            StyledDropdownMenuItem(
+                                text = order.label,
+                                leadingIcon = sortOrderIcon(order),
+                                selected = state.sortOrder == order,
                                 onClick = {
                                     viewModel.setSortOrder(order)
                                     showSortMenu = false
-                                }
+                                },
+                                modifier = Modifier.testTag("library_sort_${order.name.lowercase()}")
                             )
                         }
                     }
@@ -1083,48 +1087,39 @@ private fun VideoListCard(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                DropdownMenu(
+                StyledDropdownMenu(
                     expanded = showMenu,
                     onDismissRequest = { showMenu = false }
                 ) {
-                    DropdownMenuItem(
-                        text = { Text("Add to Playlist") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null) },
+                    StyledDropdownMenuItem(
+                        text = "Add to Playlist",
+                        leadingIcon = Icons.AutoMirrored.Rounded.PlaylistAdd,
                         onClick = {
                             showMenu = false
                             onAddToPlaylist()
                         }
                     )
-                    DropdownMenuItem(
-                        text = { Text(if (video.isFavorite) "Remove Favorite" else "Mark Favorite") },
-                        leadingIcon = {
-                            Icon(
-                                if (video.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                                contentDescription = null
-                            )
-                        },
+                    StyledDropdownMenuItem(
+                        text = if (video.isFavorite) "Remove Favorite" else "Mark Favorite",
+                        leadingIcon = if (video.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                         onClick = {
                             showMenu = false
                             onToggleFavorite()
                         }
                     )
-                    DropdownMenuItem(
-                        text = { Text("Edit Name / Origin") },
-                        leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                    StyledDropdownMenuItem(
+                        text = "Edit Name / Origin",
+                        leadingIcon = Icons.Rounded.Edit,
                         onClick = {
                             showMenu = false
                             onEditMeta()
                         }
                     )
-                    DropdownMenuItem(
-                        text = { Text("Delete Video", color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Rounded.DeleteOutline,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        },
+                    StyledDropdownDivider()
+                    StyledDropdownMenuItem(
+                        text = "Delete Video",
+                        leadingIcon = Icons.Rounded.DeleteOutline,
+                        destructive = true,
                         onClick = {
                             showMenu = false
                             onDelete()
@@ -1240,4 +1235,13 @@ private fun VideoGridCard(
             }
         }
     }
+}
+
+private fun sortOrderIcon(order: VideoSortOrder): ImageVector = when (order) {
+    VideoSortOrder.DATE_NEWEST -> Icons.Rounded.Schedule
+    VideoSortOrder.NAME_ASC -> Icons.Rounded.SortByAlpha
+    VideoSortOrder.NAME_DESC -> Icons.Rounded.SwapVert
+    VideoSortOrder.DURATION_ASC -> Icons.Rounded.HourglassTop
+    VideoSortOrder.DURATION_DESC -> Icons.Rounded.Timelapse
+    VideoSortOrder.ORIGIN -> Icons.Rounded.FolderOpen
 }
